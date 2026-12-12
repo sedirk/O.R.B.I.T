@@ -136,7 +136,11 @@ class ElectronicScaleReader:
         while True:
             reading = self.read_once()
             if not reading:
+                if recent and time.time() - recent[-1].timestamp > 2:
+                    recent.clear()
                 continue
+            if recent and reading.timestamp - recent[-1].timestamp > 2:
+                recent.clear()
 
             print(
                 f"Scale {reading.weight_g:.1f} g "
@@ -153,5 +157,19 @@ class ElectronicScaleReader:
 
             weights = [r.weight_g for r in recent]
             if max(weights) - min(weights) <= tolerance_g:
-                time.sleep(cooldown_s)
-                return recent[-1]
+                if cooldown_s <= 0:
+                    return reading
+                # Keep consuming serial frames while settling. A sleep can return
+                # an old weight even if the operator has already removed the item.
+                deadline = time.monotonic() + cooldown_s
+                while True:
+                    current = self.read_once()
+                    if not current:
+                        if time.monotonic() >= deadline:
+                            break
+                        continue
+                    if not current.stable or current.weight_g < min_weight_g or abs(current.weight_g - reading.weight_g) > tolerance_g:
+                        break
+                    if time.monotonic() >= deadline:
+                        return current
+                recent.clear()

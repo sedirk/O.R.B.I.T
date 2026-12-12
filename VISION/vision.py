@@ -1,4 +1,10 @@
-import pyrealsense2 as rs
+try:
+    import pyrealsense2 as rs
+except ImportError:
+    rs = None  # Existing-image identification and diagnostics do not need camera drivers.
+
+from uuid import uuid4
+from urllib.parse import urlsplit
 import numpy as np
 import cv2
 import time
@@ -143,19 +149,30 @@ class IntelligentScanner:
         self.ai_composite_view = AI_COMPOSITE_VIEW
         self.last_measurement_meta = {}
         self.color_sensor = None
+        if rs is None:
+            raise RuntimeError("主相机需要 pyrealsense2，离线图片请用 identify-image")
         self.pipeline = rs.pipeline()
         self.config = rs.config()
         # 保持高分辨率
         self.config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 30)
         self.config.enable_stream(rs.stream.color, 1920, 1080, rs.format.bgr8, 30)
-        self.align = rs.align(rs.stream.color)
+        self.pipeline_running = False
+        self._start_camera()
 
+    def _start_camera(self):
+        if self.pipeline_running:
+            return
         try:
             self.profile = self.pipeline.start(self.config)
             self.pipeline_running = True
-        except Exception as e:
-            self.pipeline_running = False
-            raise RuntimeError(f"RealSense 启动失败: {e}") from e
+            self._configure_camera()
+        except Exception as exc:
+            self.release()
+            raise RuntimeError(f"RealSense 启动失败: {exc}") from exc
+
+    def _configure_camera(self):
+        # A fresh stream has new intrinsics, sensors and filter state.
+        self.align = rs.align(rs.stream.color)
         self.depth_scale = self.profile.get_device().first_depth_sensor().get_depth_scale()
 
         # 滤波器
@@ -499,104 +516,85 @@ class IntelligentScanner:
         depth_frame = aligned_frames.get_depth_frame()
         return color_frame, depth_frame
 
-    def process_selection_frame(self, color_frame, depth_frame, mode, selection_bbox):
-        """Fast path for manual ROI confirmation.
+    def _depth_image(self, depth_frame, shape):
+        if not depth_frame:
+            return np.zeros(shape, dtype=np.uint16)
+        raw = np.asanyarray(depth_frame.get_data())
+        if raw.shape != shape or not raw.any():
+            return np.zeros(shape, dtype=np.uint16)
+        filtered = self.temporal.process(self.spatial.process(depth_frame))
+        # Do not borrow depth from earlier frames at currently unobserved pixels.
+        return np.where(raw > 0, np.asanyarray(filtered.as_depth_frame().get_data()), 0)
 
-        Once the user has confirmed the target box, running semantic
-        segmentation again is wasted time. This path keeps the full image for
-        AI context, estimates scale from depth at the selected box, and lets
-        the caller crop the exact ROI later.
-        """
-        filtered_depth = self.spatial.process(depth_frame)
-        filtered_depth = self.temporal.process(filtered_depth)
-        depth_frame = filtered_depth.as_depth_frame()
-
-        full_color = np.asanyarray(color_frame.get_data())
-        full_depth = np.asanyarray(depth_frame.get_data())
-        h_img, w_img = full_color.shape[:2]
-        display_image = self._rotate_for_ai(full_color, mode)
-        display_h, display_w = display_image.shape[:2]
-
-        sensor_bbox = self._display_bbox_to_sensor_bbox(selection_bbox, mode)
-        pixels = self._normalized_bbox_to_pixels(sensor_bbox, w_img, h_img)
-        if not pixels:
-            self.last_measurement_meta = {
-                "measurement_reliable": False,
-                "measurement_source": "manual_bbox_fast_no_bbox",
-                "selection_view": "full_d435i",
-                "segmentation_skipped": True,
-            }
-            return display_image, None, None
-
-        x, y, w_box, h_box = pixels
-        obj_depth_crop = full_depth[y : y + h_box, x : x + w_box]
-        valid_depths = obj_depth_crop[obj_depth_crop > 0]
-        if len(valid_depths) == 0:
-            valid_depths = full_depth[full_depth > 0]
-
-        width_mm = None
-        height_mm = None
-        meta = {
-            "measurement_reliable": False,
-            "measurement_source": "manual_bbox_fast_depth",
-            "selection_bbox": {
-                "x": int(round(selection_bbox[0] * display_w)),
-                "y": int(round(selection_bbox[1] * display_h)),
-                "w": int(round(selection_bbox[2] * display_w)),
-                "h": int(round(selection_bbox[3] * display_h)),
-                "image_w": display_w,
-                "image_h": display_h,
-                "source": "manual_fast",
-            },
-            "manual_selection_bbox": {
-                "x": selection_bbox[0],
-                "y": selection_bbox[1],
-                "w": selection_bbox[2],
-                "h": selection_bbox[3],
-            },
+    def _measured_view(self, color, color_frame, mode, pixels, source, depths, *, manual=False):
+        """All boxes use sensor coordinates until the single display transform here."""
+        h, w = color.shape[:2]
+        x, y, bw, bh = map(int, pixels)
+        box = self._rotate_bbox_for_ai({
+            "x": x, "y": y, "w": bw, "h": bh, "image_w": w, "image_h": h,
+            "source": source, "units": "pixels",
+        }, mode)
+        meta = self.last_measurement_meta = {
             "selection_view": "full_d435i",
-            "segmentation_skipped": True,
+            "selection_bbox": box,
+            "measurement_source": source,
+            "measurement_reliable": False,
+            "display_rotation": self.scale_ai_rotate % 360 if mode == "scale" else 0,
         }
+        if manual:
+            meta["segmentation_skipped"] = True
+            meta["manual_selection_bbox"] = dict(zip("xywh", self.normalized_selection(meta)))
+        else:
+            meta["segmentation_bbox"] = dict(box)
+        display = self._rotate_for_ai(color, mode)
+        valid = depths[(depths > 0) & np.isfinite(depths)] if depths is not None else ()
+        if len(valid) < max(3, bw * bh * 0.01):
+            meta["measurement_source"] = source + "_no_depth"
+            return display, None, None
 
-        if len(valid_depths) > 0:
-            reference_depth = np.percentile(valid_depths, 20) * self.depth_scale
-            intrinsics = color_frame.profile.as_video_stream_profile().get_intrinsics()
-            p_tl = rs.rs2_deproject_pixel_to_point(intrinsics, [x, y], reference_depth)
-            p_br = rs.rs2_deproject_pixel_to_point(intrinsics, [x + w_box, y + h_box], reference_depth)
-            p_img_tl = rs.rs2_deproject_pixel_to_point(intrinsics, [0, 0], reference_depth)
-            p_img_br = rs.rs2_deproject_pixel_to_point(intrinsics, [w_img, h_img], reference_depth)
+        depth = float(np.percentile(valid, 20) * self.depth_scale)
+        intrinsics = color_frame.profile.as_video_stream_profile().get_intrinsics()
 
-            width_mm = abs(p_br[0] - p_tl[0]) * 1000
-            height_mm = abs(p_br[1] - p_tl[1]) * 1000
-            frame_w_mm = abs(p_img_br[0] - p_img_tl[0]) * 1000
-            frame_h_mm = abs(p_img_br[1] - p_img_tl[1]) * 1000
-            angle = (self.scale_ai_rotate if mode == "scale" else 0) % 360
-            if angle in (90, 270):
-                frame_w_mm, frame_h_mm = frame_h_mm, frame_w_mm
-            meta.update(
-                {
-                    "selection_frame_width_mm": frame_w_mm,
-                    "selection_frame_height_mm": frame_h_mm,
-                    "selection_reference_depth_m": reference_depth,
-                }
-            )
+        def extent(left, top, right, bottom):
+            a = rs.rs2_deproject_pixel_to_point(intrinsics, [left, top], depth)
+            b = rs.rs2_deproject_pixel_to_point(intrinsics, [right, bottom], depth)
+            dims = (float(abs(b[0] - a[0]) * 1000), float(abs(b[1] - a[1]) * 1000))
+            return dims[::-1] if meta["display_rotation"] in (90, 270) else dims
 
-        self.last_measurement_meta = meta
-        print(
-            "⏱️ 框选快路径: 跳过语义分割"
-            + (f", size={width_mm:.1f}x{height_mm:.1f}mm" if width_mm and height_mm else "")
-        )
-        return display_image, width_mm, height_mm
+        width, height = extent(x, y, x + bw, y + bh)
+        view_w, view_h = extent(0, 0, w, h)
+        if not all(np.isfinite(v) and v > 0 for v in (depth, width, height, view_w, view_h)):
+            return display, None, None
+        meta.update(measurement_reliable=True, selection_frame_width_mm=view_w,
+                    selection_frame_height_mm=view_h, selection_reference_depth_m=depth)
+        return display, width, height
+
+    @staticmethod
+    def normalized_selection(measurement):
+        box = measurement.get("selection_bbox")
+        if not box:
+            return None
+        if box.get("units") == "normalized":
+            return tuple(float(box[k]) for k in "xywh")
+        return tuple(float(box[k]) / box[d] for k, d in
+                     zip("xywh", ("image_w", "image_h", "image_w", "image_h")))
+
+    def process_selection_frame(self, color_frame, depth_frame, mode, selection_bbox):
+        color = np.asanyarray(color_frame.get_data())
+        h, w = color.shape[:2]
+        sensor_bbox = self._display_bbox_to_sensor_bbox(selection_bbox, mode)
+        pixels = self._normalized_bbox_to_pixels(sensor_bbox, w, h)
+        if not pixels:
+            raise ValueError("重拍需要有效选框")
+        x, y, bw, bh = pixels
+        depths = self._depth_image(depth_frame, (h, w))[y:y+bh, x:x+bw]
+        return self._measured_view(color, color_frame, mode, pixels, "manual_fast", depths, manual=True)
 
     def _release_realsense_for_aux(self):
-        if not getattr(self, "pipeline_running", False):
-            return
-        try:
-            self.pipeline.stop()
-            self.pipeline_running = False
+        if self.release():
             print("📷 主相机已释放，准备采集辅助视角")
-        except Exception as exc:
-            print(f"⚠️ 主相机释放失败，仍尝试采集辅助视角: {exc}")
+            return True
+        return False
 
     def _warm_camera(self, frames=None):
         for _ in range(frames if frames is not None else self.exposure_settle_frames):
@@ -758,8 +756,9 @@ class IntelligentScanner:
                 frame = self._protect_highlights(frame, stats)
 
                 LOG_DIR.mkdir(exist_ok=True)
-                path = LOG_DIR / f"aux_camera_{int(time.time())}.jpg"
-                cv2.imwrite(str(path), frame)
+                path = LOG_DIR / f"aux_camera_{uuid4().hex}.jpg"
+                if not cv2.imwrite(str(path), frame) or not path.is_file() or not path.stat().st_size:
+                    raise OSError("辅助相机图像保存失败")
                 print(
                     "📷 辅助相机 辅助视角已采集: "
                     f"{path.name}, mean={stats['mean']:.1f}, p98={stats['p98']:.1f}, "
@@ -828,8 +827,16 @@ class IntelligentScanner:
 
     def ask_ollama(self, image, width_mm, height_mm, weight_g=None, labels=None, locations=None, mode="auto", aux_image=None, context_image=None, selection_bbox=None):
         """使用标准的 Chat 接口发送请求"""
-        display_model = self._cloud_model_name() if (getattr(self, "ai_provider", "ollama") or "ollama").strip().lower() != "ollama" else self.ollama_model
-        print(f"🚀 正在发送给 {display_model} (Chat Mode)...")
+        provider = (getattr(self, "ai_provider", "ollama") or "ollama").strip().lower()
+        endpoint = self.ollama_api_url if provider == "ollama" else self._openai_chat_endpoint()
+        if not getattr(self, "ai_send_context", provider == "ollama"):
+            context_image = aux_image = None
+        if not getattr(self, "ai_send_locations", provider == "ollama"):
+            locations = []
+        print(f"识别目标 {urlsplit(endpoint).hostname}（{provider}） · 裁图"
+              + (" + 全帧" if context_image is not None else "")
+              + (" + 侧图" if aux_image is not None else "")
+              + (" + 库位候选" if locations else " · 无库位"))
 
         image_rule = "图像是俯视主视角，只识别裁图中央或秤盘上的小物品。"
         aux_context = "无"
@@ -853,8 +860,8 @@ class IntelligentScanner:
             images = [self.image_to_base64(image)]
         image_payload_mb = sum(len(item) * 3 / 4 for item in images) / (1024 * 1024)
         print(f"⏱️ AI 图像载荷: {len(images)} 张, 约 {image_payload_mb:.2f} MB")
-        label_context = json.dumps(labels[:40], ensure_ascii=False) if labels else "[]"
-        location_context = json.dumps(locations[:40], ensure_ascii=False) if locations else "[]"
+        label_context = json.dumps(labels, ensure_ascii=False) if labels else "[]"
+        location_context = json.dumps(locations, ensure_ascii=False) if locations else "[]"
         weight_context = f"{weight_g:.1f}g" if weight_g is not None else "未读取"
         if width_mm and height_mm and width_mm > 0 and height_mm > 0:
             size_context = f"{width_mm:.1f}mm x {height_mm:.1f}mm"
@@ -904,6 +911,7 @@ class IntelligentScanner:
         )
         json_schema = {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "name": {"type": "string"},
                 "category": {"type": "string"},
@@ -912,7 +920,7 @@ class IntelligentScanner:
                 "manufacturer": {"type": ["string", "null"], "maxLength": 64},
                 "model": {"type": ["string", "null"], "maxLength": 64},
                 "tags": {"type": "array", "items": {"type": "string", "maxLength": 40}, "minItems": 1, "maxItems": 4},
-                "suggested_location": {"type": ["string", "null"], "maxLength": 48},
+                "suggested_location": {"type": ["string", "null"], "maxLength": 256},
                 "reasoning": {"type": "string", "maxLength": 80},
             },
             "required": ["name", "category", "description", "size", "manufacturer", "model", "tags", "suggested_location", "reasoning"],
@@ -1055,17 +1063,14 @@ class IntelligentScanner:
 
                 if response.status_code != 200:
                     print(f"❌ API 报错: {response.status_code}")
-                    print(f"❌ 错误详情: {response.text}")
                     return None
 
                 result = response.json()
                 if "message" in result:
                     message = result.get("message") or {}
                     content = message.get("content") or ""
-                    thinking = message.get("thinking") or ""
                 elif "response" in result:
                     content = result.get("response") or ""
-                    thinking = result.get("thinking") or ""
                 else:
                     print(f"⚠️ 响应结构极其异常: {result}")
                     return None
@@ -1086,7 +1091,6 @@ class IntelligentScanner:
                 else:
                     cloud_num_predict = max(num_predict * 4, 2048)
                 content = ""
-                last_error_text = ""
                 retry_prompt = prompt
 
                 def send_cloud_request(active_prompt, max_output_tokens, response_format):
@@ -1148,8 +1152,8 @@ class IntelligentScanner:
                         )
 
                     if response.status_code != 200:
-                        last_error_text = response.text
-                        break
+                        print(f"❌ API 报错 HTTP {response.status_code}")
+                        return None
 
                     result = response.json()
                     content = extract_openai_content(result)
@@ -1161,7 +1165,7 @@ class IntelligentScanner:
                         content = json_text
                         break
 
-                    print(f"⚠️ 云端返回非 JSON，片段: {content[:160]}")
+                    print("⚠️ 云端返回非 JSON，重新请求结构化结果")
                     retry_prompt = (
                         "重新输出完整 JSON 对象，第一字符必须是 {，最后字符必须是 }。"
                         "不要写 Here is、说明、Markdown、代码围栏或任何 JSON 外文本。"
@@ -1172,77 +1176,24 @@ class IntelligentScanner:
                     )
                 print(f"⏱️ 网络耗时: {time.time() - start_t:.2f}s")
 
-                if last_error_text:
-                    print(f"❌ API 报错: {response.status_code}")
-                    print(f"❌ 错误详情: {last_error_text}")
-                    return None
-
-                thinking = ""
-
-            if content.strip():
+            if isinstance(content, str) and content.strip():
                 return content
-
-            if thinking:
-                print("⚠️ AI 只返回了 thinking，使用本地结构化兜底，片段如下：")
-                print(thinking[:500])
-                return json.dumps(
-                    self._fallback_json_from_thinking(thinking, width_mm, height_mm, weight_g),
-                    ensure_ascii=False,
-                )
-
             print("⚠️ AI content 为空")
             return None
 
         except Exception as e:
-            print(f"❌ 连接/处理错误: {e}")
+            print(f"❌ 连接/处理错误 {type(e).__name__}")
             return None
-
-    def _fallback_json_from_thinking(self, thinking, width_mm, height_mm, weight_g=None):
-        size = None
-        if width_mm and height_mm and 5 <= width_mm <= 2000 and 5 <= height_mm <= 2000:
-            size = f"{width_mm:.1f}mm x {height_mm:.1f}mm"
-
-        reasoning = f"{self.ollama_model} 仅返回 thinking 未返回 content；程序不再根据 thinking 关键词推断品类，已生成待人工确认草稿。"
-        if weight_g is not None:
-            reasoning += f" 重量来自电子秤读数 {weight_g:.1f}g。"
-
-        return {
-            "name": "待确认物品",
-            "category": "待确认",
-            "description": "模型未返回最终 JSON，已生成待人工确认的入库草稿。",
-            "size": size,
-            "model": None,
-            "tags": ["待确认"],
-            "suggested_location": None,
-            "reasoning": reasoning,
-        }
 
     @staticmethod
     def parse_ai_json(ai_response):
-        if not ai_response:
-            return None
         extracted = IntelligentScanner._extract_json_text(ai_response)
-        if extracted:
-            return json.loads(extracted)
-        clean_json = ai_response.replace("```json", "").replace("```", "").strip()
-        try:
-            return json.loads(clean_json)
-        except json.JSONDecodeError:
-            start = clean_json.find("{")
-            end = clean_json.rfind("}")
-            if start >= 0 and end > start:
-                try:
-                    return json.loads(clean_json[start : end + 1])
-                except json.JSONDecodeError:
-                    pass
-        print("⚠️ AI 未返回可解析 JSON，原始内容如下：")
-        print(ai_response)
-        return None
+        return json.loads(extracted) if extracted else None
 
     @staticmethod
     def normalize_ai_data(data, labels=None, locations=None):
-        if not isinstance(data, dict):
-            return data
+        if not isinstance(data, dict) or not isinstance(data.get("name"), str) or not data["name"].strip():
+            return None
 
         required = {
             "name": "待确认物品",
@@ -1255,11 +1206,14 @@ class IntelligentScanner:
             "suggested_location": None,
             "reasoning": "",
         }
-        normalized = {**required, **data}
+        # Never merge model-controlled keys such as assetId, code, weight or approval flags.
+        normalized = {key: data.get(key, default) for key, default in required.items()}
 
         for key in ("name", "category", "description", "size", "manufacturer", "model", "suggested_location", "reasoning"):
             value = normalized.get(key)
-            if isinstance(value, str):
+            if not isinstance(value, str):
+                normalized[key] = required[key]
+            else:
                 value = value.strip()
                 if value.lower() in {"unknown", "unk", "n/a", "na", "none", "null"} or value in {"未知", "不明", "无"}:
                     value = None if key in {"size", "manufacturer", "model", "suggested_location"} else ""
@@ -1279,41 +1233,65 @@ class IntelligentScanner:
             tags = [part.strip() for part in re.split(r"[,，、/;；\n]+", tags) if part.strip()]
         elif not isinstance(tags, list):
             tags = []
-        normalized["tags"] = IntelligentScanner._clean_homebox_tags(
-            [str(tag).strip() for tag in tags if str(tag).strip()],
-            normalized,
+        normalized["name"] = normalized["name"] or "待确认物品"
+        existing = {item.get("name") if isinstance(item, dict) else item for item in labels or []}
+        category = normalized["category"]
+        proposed = IntelligentScanner._dedupe_text(
+            [x.strip() for x in [category, *tags] if isinstance(x, str) and x.strip()]
+        )
+        normalized["tags"] = [x for x in proposed if x in existing][:4]
+        normalized["category"] = next(iter(normalized["tags"]), "")
+        normalized["suggested_new_tags"] = IntelligentScanner._clean_homebox_tags(
+            [x for x in proposed if x not in existing and len(x) <= 40], normalized
         )[:4]
-        if labels is not None:
-            allowed_labels = {
-                str(item.get("name") if isinstance(item, dict) else item).strip()
-                for item in (labels or [])
-                if str(item.get("name") if isinstance(item, dict) else item).strip()
-            }
-            exact_tags = [tag for tag in normalized["tags"] if tag in allowed_labels]
-            if exact_tags:
-                normalized["tags"] = exact_tags[:4]
-        if normalized["tags"]:
-            category = str(normalized.get("category") or "").strip()
-            tag_keys = {IntelligentScanner._tag_key(tag) for tag in normalized["tags"]}
-            category_key = IntelligentScanner._tag_key(category)
-            if not category or category_key not in tag_keys:
-                normalized["category"] = normalized["tags"][0]
-
-        location = normalized.get("suggested_location")
-        if isinstance(location, str) and re.search(r"电子秤|秤盘|托盘|桌面|玻璃|现场|当前位置|turntable|platter|table", location, re.I):
+        paths = {(item.get("path") or item.get("name")) if isinstance(item, dict) else item
+                 for item in locations or []}
+        if not normalized["suggested_location"] or normalized["suggested_location"] not in paths:
             normalized["suggested_location"] = None
-        elif locations is not None:
-            allowed_locations = {
-                str(item.get("name") if isinstance(item, dict) else item).strip()
-                for item in (locations or [])
-                if str(item.get("name") if isinstance(item, dict) else item).strip()
-            }
-            if str(location or "").strip() not in allowed_locations:
-                normalized["suggested_location"] = None
-            else:
-                normalized["suggested_location"] = str(location).strip()
-
         return normalized
+
+    @classmethod
+    def context_candidates(cls, labels, locations, history, query=None):
+        """Keep suggestions local. Rank confirmed names/aliases and exact models before recency."""
+        q = query or {}
+        names = {cls._tag_key(q.get(k)) for k in ("name", "model", "manufacturer")} - {""}
+
+        def relevance(row):
+            if q.get("model") and cls._tag_key(q["model"]) == cls._tag_key(row.get("model")):
+                return 2
+            return int(any(cls._tag_key(alias) in names for alias in row.get("aliases", [])))
+
+        ranked = sorted(history, key=relevance, reverse=True)
+
+        def shortlist(values, field, limit):
+            vocabulary = set(values or [])
+            matches = [word for word in values or [] if any(
+                len(term) >= 2 and (term in cls._tag_key(word) or cls._tag_key(word) in term) for term in names)]
+            seen = [v for row in ranked for v in row.get(field, []) if v in vocabulary]
+            return cls._dedupe_text(matches + seen + sorted(vocabulary))[:limit]
+
+        return {"tags": shortlist(labels, "tags", 24), "locations": shortlist(locations, "locations", 8)}
+
+    def identify_frame(self, image, measurement, labels, locations, aux_image=None):
+        bbox = self.normalized_selection(measurement)
+        crop = self._crop_by_normalized_bbox(image, bbox)
+        send_context = getattr(self, "ai_send_context", self.ai_provider == "ollama")
+        send_locations = getattr(self, "ai_send_locations", self.ai_provider == "ollama")
+        if not send_context and crop.shape[:2] == image.shape[:2]:
+            raise ValueError("仅发送裁图时需要有效目标选框，请先框选物品")
+        history = getattr(self, "confirmed_history", ())
+        context = self.context_candidates(labels, locations, history)
+        location_options = context["locations"] if send_locations else []
+        response = self.ask_ollama(
+            crop, measurement.get("width_mm"), measurement.get("height_mm"),
+            weight_g=measurement.get("weight_g"), labels=context["tags"], locations=location_options,
+            mode=measurement.get("mode", "auto"), aux_image=aux_image if send_context else None,
+            context_image=image if send_context and bbox else None, selection_bbox=bbox,
+        )
+        data = self.normalize_ai_data(self.parse_ai_json(response), labels, location_options)
+        if data:
+            data["context_candidates"] = self.context_candidates(labels, locations, history, data)
+        return data
 
     @staticmethod
     def _dedupe_text(values):
@@ -1364,7 +1342,21 @@ class IntelligentScanner:
         return result
 
     def capture_object(self, mode="auto", weight_g=None, selection_bbox=None):
-        """Capture one aligned frame and return the cropped inventory subject."""
+        """Capture one full preview and its own evidence, restarting after USB handoff."""
+        self.last_measurement_meta = {}
+        self.last_aux_image = self.last_aux_image_path = None
+        try:
+            if self.pipeline_running:
+                # Do not reuse temporal state across different inventory items.
+                self.temporal = rs.temporal_filter()
+            else:
+                self._start_camera()
+            return self._capture_object(mode, weight_g, selection_bbox)
+        except Exception:
+            self.release()
+            raise
+
+    def _capture_object(self, mode, weight_g, selection_bbox):
         self._prepare_color_auto_exposure(mode, self.color_width, self.color_height)
         selection_roi_applied = False
         if selection_bbox:
@@ -1374,7 +1366,7 @@ class IntelligentScanner:
         def capture_processed():
             start_t = time.time()
             color_frame, depth_frame = self._wait_aligned_frame()
-            if not color_frame or not depth_frame:
+            if not color_frame:
                 return None, None, None
             if selection_bbox:
                 result = self.process_selection_frame(color_frame, depth_frame, mode, selection_bbox)
@@ -1389,15 +1381,19 @@ class IntelligentScanner:
         if crop_img is None:
             return None, None
 
-        stats_image = self._crop_by_normalized_bbox(crop_img, selection_bbox) if selection_bbox else crop_img
+        roi = selection_bbox or self.normalized_selection(self.last_measurement_meta)
+        stats_image = self._crop_by_normalized_bbox(crop_img, roi)
         stats = self._brightness_stats(stats_image)
         retried = False
         if self._should_retry_exposure(stats) and self._try_manual_exposure_adjustment(stats):
             retried = True
             self._warm_camera()
+            initial_meta = self.last_measurement_meta
             retry_crop, retry_width, retry_height = capture_processed()
+            retry_meta, self.last_measurement_meta = self.last_measurement_meta, initial_meta
             if retry_crop is not None:
-                retry_stats_image = self._crop_by_normalized_bbox(retry_crop, selection_bbox) if selection_bbox else retry_crop
+                retry_roi = selection_bbox or self.normalized_selection(retry_meta)
+                retry_stats_image = self._crop_by_normalized_bbox(retry_crop, retry_roi)
                 retry_stats = self._brightness_stats(retry_stats_image)
                 old_score = abs(stats["mean"] - self.exposure_target_mean)
                 new_score = abs(retry_stats["mean"] - self.exposure_target_mean)
@@ -1406,6 +1402,8 @@ class IntelligentScanner:
                 if (retry_safe and (new_score <= old_score or retry_stats["mean"] > stats["mean"])) or (
                     not old_safe and retry_stats["p98"] <= stats["p98"]
                 ):
+                    self.last_measurement_meta = retry_meta
+                    roi = retry_roi
                     crop_img, width, height, stats = retry_crop, retry_width, retry_height, retry_stats
                     print(
                         "✅ 重拍亮度: "
@@ -1419,7 +1417,7 @@ class IntelligentScanner:
                     )
 
         crop_img, enhanced = self._enhance_crop_for_ai(crop_img, stats)
-        final_stats_image = self._crop_by_normalized_bbox(crop_img, selection_bbox) if selection_bbox else crop_img
+        final_stats_image = self._crop_by_normalized_bbox(crop_img, roi)
         final_stats = self._brightness_stats(final_stats_image)
         if enhanced:
             print(
@@ -1427,9 +1425,14 @@ class IntelligentScanner:
                 f"mean {stats['mean']:.1f} -> {final_stats['mean']:.1f}"
             )
 
-        if self.aux_camera_enabled and self.aux_release_realsense:
-            self._release_realsense_for_aux()
-        aux_img, aux_path = self.capture_auxiliary_view()
+        # Own the full frame before handing the USB bus to the auxiliary camera.
+        crop_img = crop_img.copy()
+        aux_img, aux_path = None, None
+        if self.aux_camera_enabled and (not self.aux_release_realsense or self._release_realsense_for_aux()):
+            try:
+                aux_img, aux_path = self.capture_auxiliary_view()
+            except (OSError, RuntimeError, cv2.error) as exc:
+                print(f"⚠️ 本件无辅助视角: {exc}")
         self.last_aux_image = aux_img
         self.last_aux_image_path = aux_path
 
@@ -1453,33 +1456,12 @@ class IntelligentScanner:
         return crop_img, measurement
 
     def capture_and_identify(self, mode="auto", weight_g=None, labels=None, locations=None):
-        """Capture one aligned frame, measure the object, and ask Ollama."""
+        """Return the full preview alongside the measurement and normalized AI proposal."""
         crop_img, measurement = self.capture_object(mode=mode, weight_g=weight_g)
         if crop_img is None or not measurement:
             return None, None, None
 
-        width = measurement["width_mm"]
-        height = measurement["height_mm"]
-        if width and height:
-            print(f"✅ 测量完成: {width:.1f}x{height:.1f}mm")
-        else:
-            print("✅ 拍摄完成: 尺寸未可靠测得")
-        ai_response = self.ask_ollama(
-            crop_img,
-            width,
-            height,
-            weight_g=weight_g,
-            labels=labels,
-            locations=locations,
-            mode=mode,
-            aux_image=self.last_aux_image,
-        )
-        data = self.parse_ai_json(ai_response)
-        if not data:
-            return None, crop_img, measurement
-
-        data = self.normalize_ai_data(data, labels=labels, locations=locations)
-        print(json.dumps(data, indent=4, ensure_ascii=False))
+        data = self.identify_frame(crop_img, measurement, labels, locations, self.last_aux_image)
         return data, crop_img, measurement
 
     def select_central_object(self, mask, center_x, center_y):
@@ -1790,14 +1772,17 @@ class IntelligentScanner:
         real_w_mm = extent[0] * 1000
         real_h_mm = extent[1] * 1000
 
-        # 7. 裁切 RGB
-        pad = 40
-        final_crop = color_image[
-            max(0, y-pad):min(h_full, y+h_box+pad),
-            max(0, x-pad):min(w_full, x+w_box+pad)
-        ]
-
-        return final_crop, real_w_mm, real_h_mm
+        if w_box <= 0 or h_box <= 0:
+            return None, None, None
+        self.last_measurement_meta = {
+            "selection_view": "full_d435i",
+            "display_rotation": 0,
+            "measurement_reliable": True,
+            "measurement_source": "furniture_geometry",
+            "selection_bbox": {"x": x, "y": y, "w": w_box, "h": h_box,
+                               "image_w": w_full, "image_h": h_full, "source": "furniture_geometry", "units": "pixels"},
+        }
+        return color_image, float(real_w_mm), float(real_h_mm)
 
     def _parse_roi(self, roi_value, img_w, img_h):
         """Parse x,y,w,h from pixel values or fractional image coordinates."""
@@ -1953,201 +1938,49 @@ class IntelligentScanner:
             global_x, global_y, final_w, final_h = roi_x, roi_y, roi_w, roi_h
             measurement_reliable = False
 
-        display_image = self._rotate_for_ai(full_color, "scale")
-        selection_bbox = None
-        if bbox_source != "full_roi":
-            selection_bbox = {
-                "x": global_x,
-                "y": global_y,
-                "w": final_w,
-                "h": final_h,
-                "image_w": w_img,
-                "image_h": h_img,
-                "source": bbox_source,
-            }
-            selection_bbox = self._rotate_bbox_for_ai(selection_bbox, "scale")
-
-        obj_depth_crop = full_depth[global_y : global_y + final_h, global_x : global_x + final_w]
-        valid_depths = obj_depth_crop[obj_depth_crop > 0]
-
-        if len(valid_depths) == 0 or not measurement_reliable:
-            self.last_measurement_meta = {
-                "measurement_reliable": False,
-                "measurement_source": bbox_source,
-            }
-            if selection_bbox:
-                self.last_measurement_meta["selection_bbox"] = selection_bbox
-            if len(valid_roi_depths) > 100:
-                try:
-                    reference_depth = np.percentile(valid_roi_depths, 20) * self.depth_scale
-                    intrinsics = color_frame.profile.as_video_stream_profile().get_intrinsics()
-                    p_img_tl = rs.rs2_deproject_pixel_to_point(intrinsics, [0, 0], reference_depth)
-                    p_img_br = rs.rs2_deproject_pixel_to_point(intrinsics, [w_img, h_img], reference_depth)
-                    self.last_measurement_meta.update(
-                        {
-                            "selection_frame_width_mm": abs(p_img_br[0] - p_img_tl[0]) * 1000,
-                            "selection_frame_height_mm": abs(p_img_br[1] - p_img_tl[1]) * 1000,
-                            "selection_reference_depth_m": reference_depth,
-                            "selection_view": "full_d435i",
-                        }
-                    )
-                except Exception as exc:
-                    print(f"⚠️ 手动框尺寸参考计算失败: {exc}")
-            return display_image, None, None
-
-        front_depth = np.percentile(valid_depths, 20) * self.depth_scale
-        intrinsics = color_frame.profile.as_video_stream_profile().get_intrinsics()
-        p_tl = rs.rs2_deproject_pixel_to_point(intrinsics, [global_x, global_y], front_depth)
-        p_br = rs.rs2_deproject_pixel_to_point(
-            intrinsics,
-            [global_x + final_w, global_y + final_h],
-            front_depth,
-        )
-        p_img_tl = rs.rs2_deproject_pixel_to_point(intrinsics, [0, 0], front_depth)
-        p_img_br = rs.rs2_deproject_pixel_to_point(intrinsics, [w_img, h_img], front_depth)
-
-        real_w = abs(p_br[0] - p_tl[0]) * 1000
-        real_h = abs(p_br[1] - p_tl[1]) * 1000
-        frame_w_mm = abs(p_img_br[0] - p_img_tl[0]) * 1000
-        frame_h_mm = abs(p_img_br[1] - p_img_tl[1]) * 1000
-        self.last_measurement_meta = {
-            "measurement_reliable": True,
-            "measurement_source": bbox_source,
-            "selection_bbox": selection_bbox,
-            "selection_frame_width_mm": frame_w_mm,
-            "selection_frame_height_mm": frame_h_mm,
-            "selection_reference_depth_m": front_depth,
-            "selection_view": "full_d435i",
-        }
-        print(
-            "📐 秤盘主体框: "
-            f"{final_w}x{final_h}px source={bbox_source}, "
-            f"size={real_w:.1f}x{real_h:.1f}mm"
-        )
-        return display_image, real_w, real_h
+        depths = (full_depth[global_y:global_y + final_h, global_x:global_x + final_w]
+                  if measurement_reliable else None)
+        return self._measured_view(full_color, color_frame, "scale",
+                                   (global_x, global_y, final_w, final_h), bbox_source, depths)
 
     def process_frame(self, color_frame, depth_frame, mode="auto"):
-        # 预处理深度
-        filtered_depth = self.spatial.process(depth_frame)
-        filtered_depth = self.temporal.process(filtered_depth)
-        depth_frame = filtered_depth.as_depth_frame()
-
-        full_color = np.asanyarray(color_frame.get_data())
-        full_depth = np.asanyarray(depth_frame.get_data())
-        h_img, w_img = full_color.shape[:2]
-
-        # ==========================================
-        # 1. 策略分发
-        # ==========================================
-        proc_color = full_color
-        offset_x, offset_y = 0, 0
-        if mode == "furniture":
-            # === 新增：家具模式 (RANSAC) ===
-            return self.process_with_geometry(full_color, full_depth)
+        self.last_measurement_meta = {}
+        color = np.asanyarray(color_frame.get_data())
+        h, w = color.shape[:2]
+        depth = self._depth_image(depth_frame, (h, w))
         if mode == "scale":
-            return self.process_scale_frame(full_color, full_depth, color_frame)
+            return self.process_scale_frame(color, depth, color_frame)
+        if mode == "furniture" and depth.any():
+            result = self.process_with_geometry(color, depth)
+            if result[0] is not None:
+                return result
+
+        # Macro crops only the detector input. Preview and all persisted coordinates
+        # are always relative to the complete displayed image.
+        ox, oy = 0, 0
+        region = color
         if mode == "macro":
-            # 微距模式：强行只看中间 640x480
-            rw, rh = 640, 480
-            rx, ry = (w_img - rw)//2, (h_img - rh)//2
-            proc_color = full_color[ry:ry+rh, rx:rx+rw]
-            full_depth = full_depth[ry:ry+rh, rx:rx+rw] # 深度图也切
-            offset_x, offset_y = rx, ry
+            ox, oy = max(0, (w - 640) // 2), max(0, (h - 480) // 2)
+            region = color[oy:oy+480, ox:ox+640]
+        box, mask = self.get_visual_foreground_bbox(region, prefer_center=(mode == "auto"))
+        if box is None or mask is None:
+            # Let the operator draw a box on an unmeasured preview, even without depth.
+            return self._measured_view(color, color_frame, mode,
+                                       (ox, oy, region.shape[1], region.shape[0]), "manual_required", None)
+        x, y, bw, bh = map(int, box)
+        dx, dy = x + ox, y + oy
+        depths = depth[dy:dy+bh, dx:dx+bw][mask[y:y+bh, x:x+bw] > 0]
+        return self._measured_view(color, color_frame, mode, (dx, dy, bw, bh),
+                                   f"visual_{mode}", depths)
 
-        bbox, mask = self.get_visual_foreground_bbox(proc_color, prefer_center=(mode == "auto"))
-        if bbox is None or mask is None:
-            return None, None, None
-        final_x, final_y, final_w, final_h = bbox
-        # ==========================================
-        # 4. 深度计算 (复用之前的抗透明算法)
-        # ==========================================
-        # 注意：这里要处理越界保护
-        d_y1 = max(0, final_y)
-        d_y2 = min(proc_color.shape[0], final_y+final_h)
-        d_x1 = max(0, final_x)
-        d_x2 = min(proc_color.shape[1], final_x+final_w)
+    def run(self, on_success_callback=None, labels=None, locations=None):
+        try:
+            self._run_viewfinder(on_success_callback, labels, locations)
+        finally:
+            self.release()
+            cv2.destroyAllWindows()
 
-        obj_depth_crop = full_depth[d_y1:d_y2, d_x1:d_x2]
-        obj_mask_crop = mask[d_y1:d_y2, d_x1:d_x2]
-
-        valid_depths = obj_depth_crop[(obj_mask_crop > 0) & (obj_depth_crop > 0)]
-        if len(valid_depths) == 0: return None, None, None
-
-        sorted_depths = np.sort(valid_depths)
-        p_idx = int(len(sorted_depths) * 0.20)
-        front_depth = sorted_depths[p_idx] * self.depth_scale
-
-        # ==========================================
-        # 5. 计算尺寸 & 智能裁切
-        # ==========================================
-        intrinsics = color_frame.profile.as_video_stream_profile().get_intrinsics()
-
-        # 还原到全局坐标
-        global_x = final_x + offset_x
-        global_y = final_y + offset_y
-
-        p_tl = rs.rs2_deproject_pixel_to_point(intrinsics, [global_x, global_y], front_depth)
-        p_br = rs.rs2_deproject_pixel_to_point(intrinsics, [global_x+final_w, global_y+final_h], front_depth)
-        p_img_tl = rs.rs2_deproject_pixel_to_point(intrinsics, [0, 0], front_depth)
-        p_img_br = rs.rs2_deproject_pixel_to_point(intrinsics, [w_img, h_img], front_depth)
-
-        real_w = abs(p_br[0] - p_tl[0]) * 1000
-        real_h = abs(p_br[1] - p_tl[1]) * 1000
-        frame_w_mm = abs(p_img_br[0] - p_img_tl[0]) * 1000
-        frame_h_mm = abs(p_img_br[1] - p_img_tl[1]) * 1000
-        segmentation_bbox = {
-            "x": global_x,
-            "y": global_y,
-            "w": final_w,
-            "h": final_h,
-            "image_w": w_img,
-            "image_h": h_img,
-            "source": f"visual_{mode}",
-        }
-
-        if mode == "auto":
-            self.last_measurement_meta = {
-                "measurement_reliable": True,
-                "measurement_source": "visual_auto_full_view",
-                "segmentation_bbox": segmentation_bbox,
-                "selection_bbox": segmentation_bbox,
-                "selection_frame_width_mm": frame_w_mm,
-                "selection_frame_height_mm": frame_h_mm,
-                "selection_reference_depth_m": front_depth,
-                "selection_view": "full_d435i",
-            }
-            return full_color, real_w, real_h
-
-        # 生成 AI 用的图
-        # 把背景涂黑
-        clean_image = proc_color.copy()
-        clean_image[mask == 0] = 0
-
-        # 自动裁切出物体 (Auto模式下这会自动放大物体；Full模式下是全图)
-        pad = 20
-        crop = clean_image[
-            max(0, final_y-pad):min(clean_image.shape[0], final_y+final_h+pad),
-            max(0, final_x-pad):min(clean_image.shape[1], final_x+final_w+pad)
-        ]
-        crop_h, crop_w = crop.shape[:2]
-        self.last_measurement_meta = {
-            "measurement_reliable": True,
-            "measurement_source": f"visual_{mode}",
-            "segmentation_bbox": segmentation_bbox,
-            "selection_bbox": {
-                "x": 0,
-                "y": 0,
-                "w": crop_w,
-                "h": crop_h,
-                "image_w": crop_w,
-                "image_h": crop_h,
-                "source": f"visual_{mode}_crop",
-            },
-        }
-
-        return self._rotate_for_ai(crop, mode), real_w, real_h
-
-    def run(self, on_success_callback=None):
+    def _run_viewfinder(self, on_success_callback, labels, locations):
         print("\n=== 📷 智能扫描仪 (Auto-Focus) ===")
         print(" [SPACE] 识别")
         print(" [S]     切换模式 (Scale / Auto / Full / Macro / Furniture)")
@@ -2160,10 +1993,8 @@ class IntelligentScanner:
 
         while True:
             # 获取帧
-            frames = self.pipeline.wait_for_frames()
-            aligned_frames = self.align.process(frames)
-            color_frame = aligned_frames.get_color_frame()
-            depth_frame = aligned_frames.get_depth_frame()
+            self._start_camera()
+            color_frame, _ = self._wait_aligned_frame()
             if not color_frame: continue
 
             # 预览处理
@@ -2203,36 +2034,18 @@ class IntelligentScanner:
 
             if key == 32: # SPACE
                 print(f"\n📸 扫描中 ({mode_name})...")
-                # 传入当前模式
-                crop_img, width, height = self.process_frame(color_frame, depth_frame, mode=mode_name)
-
-                if crop_img is not None:
-                    print(f"✅ 测量完成: {width:.1f}x{height:.1f}mm")
-
-                    # 1. 接收返回值
-                    ai_response = self.ask_ollama(crop_img, width, height, mode=mode_name)
-
-                    # 2. 打印结果
-                    print("\n" + "="*40)
-                    print("🤖 Qwen3-VL 识别报告:")
-                    print("="*40)
-
-                    if ai_response:
-                        data = self.parse_ai_json(ai_response)
-                        if data:
-                            print(json.dumps(data, indent=4, ensure_ascii=False))
-
-                            # 如果有回调，传给 main.py
-                            if on_success_callback:
-                                on_success_callback(data, crop_img)
-                    else:
-                        print("❌ AI 返回为空 (Check Ollama logs)")
-
-                    print("="*40 + "\n")
-
-                    cv2.imshow("Result Crop", crop_img)
+                data, preview, measurement = self.capture_and_identify(
+                    mode=mode_name, labels=labels, locations=locations
+                )
+                if not data:
+                    print("识别失败，请调整后重试")
+                    continue
+                if on_success_callback:
+                    on_success_callback(data, preview, measurement)
                 else:
-                    print("⚠️ 扫描失败，未对准物体")
+                    print(json.dumps(data, ensure_ascii=False, indent=2))
+                cv2.imshow("Result Crop", self._crop_by_normalized_bbox(
+                    preview, self.normalized_selection(measurement)))
 
             elif key == ord('s'):
                 mode_idx = (mode_idx + 1) % len(modes)
@@ -2241,17 +2054,17 @@ class IntelligentScanner:
             elif key == ord('q'):
                 break
 
-        self.pipeline.stop()
-        cv2.destroyAllWindows()
-
     def release(self):
+        if not getattr(self, "pipeline_running", False):
+            return True
         try:
-            if getattr(self, "pipeline_running", False):
-                self.pipeline.stop()
-                self.pipeline_running = False
-        except Exception:
-            pass
+            self.pipeline.stop()
+            return True
+        except Exception as exc:
+            print(f"主相机释放失败，跳过辅助视角并在下一次采集重新启动主相机。{exc}")
+            return False
+        finally:
+            self.pipeline_running = False
 
 if __name__ == "__main__":
-    app = IntelligentScanner()
-    app.run()
+    IntelligentScanner().run()

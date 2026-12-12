@@ -12,7 +12,7 @@ from rembg import remove
 OLLAMA_MODEL = "qwen3-vl:8b"
 
 # 2. 强制使用 Chat 接口 (视觉模型的标准)
-OLLAMA_API_URL = "http://192.168.31.164:11434/api/chat"
+OLLAMA_API_URL = "http://127.0.0.1:11434/api/chat"
 # ===========================================
 
 class IntelligentScanner:

@@ -44,16 +44,10 @@ def font(size: int, bold: bool = False):
 
 def canonical_asset_code(value) -> str:
     text = str(value or "").strip().upper()
-    if not text:
-        return ""
-    if text.startswith("ORB-"):
-        text = text[4:]
-    elif text.startswith("ORB"):
-        text = text[3:]
-    digits = re.sub(r"\D", "", text)
-    if len(digits) >= 10:
-        return digits[:10]
-    return ""
+    if re.fullmatch(r"[0-9]{3}-[0-9]{7}", text):
+        return text.replace("-", "")
+    match = re.fullmatch(r"(?:ORB-)?([0-9]{10})", text)
+    return match.group(1) if match else ""
 
 
 def item_code(item: dict) -> str:
@@ -106,17 +100,14 @@ def owner_home_url() -> str:
 
 
 def display_code(item: dict) -> str:
-    return f"ORB-{rfid_epc_code(item)}"
+    code = rfid_epc_code(item)
+    return f"ORB-{code}" if code else ""
 
 
 def rfid_epc_code(item: dict) -> str:
-    for key in ("assetId", "asset_id", "rfid_code", "epc_code", "code"):
-        code = canonical_asset_code(item.get(key))
-        if code:
-            return code
-    source = str(item.get("id") or item.get("name") or "ORBIT")
-    value = int.from_bytes(hashlib.blake2s(source.encode("utf-8"), digest_size=4).digest(), "big")
-    return f"000000{value % 10000:04d}"
+    codes = {canonical_asset_code(item[key]) for key in ("assetId", "asset_id")
+             if item.get(key) not in (None, "")}
+    return codes.pop() if len(codes) == 1 else ""
 
 
 def rfid_epc_hex(item: dict) -> str:
@@ -292,7 +283,7 @@ def human_label_image(item: dict, ai: Optional[dict] = None, measurement: Option
             left_meta.append(f"{float(weight):.1f}g")
         except Exception:
             pass
-    if width and height:
+    if width and height and (measurement.get("measurement_reliable") is not False or measurement.get("dimensions_confirmed")):
         try:
             left_meta.append(f"{float(width):.0f}x{float(height):.0f}mm")
         except Exception:
@@ -415,7 +406,8 @@ def raw_print(printer_name: str, payload: bytes, document_name: str = "O.R.B.I.T
         win32print.StartDocPrinter(handle, 1, (document_name, None, "RAW"))
         try:
             win32print.StartPagePrinter(handle)
-            win32print.WritePrinter(handle, payload)
+            if win32print.WritePrinter(handle, payload) != len(payload):
+                raise RuntimeError("打印任务提交不完整，请核对队列")
             win32print.EndPagePrinter(handle)
         finally:
             win32print.EndDocPrinter(handle)
@@ -465,11 +457,17 @@ def print_item_label_set(
     item: dict,
     ai: Optional[dict] = None,
     measurement: Optional[dict] = None,
-    homebox_url: str = "http://192.168.31.3:3100",
+    homebox_url: str = "http://127.0.0.1:3100",
     printer_name: str = DEFAULT_PRINTER,
     dry_run: bool = False,
+    *,
+    print_human: bool = True,
+    print_code: bool = True,
+    on_progress=None,
 ) -> dict:
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if not rfid_epc_code(item):
+        raise ValueError("缺少有效且一致的十位资产编号")
+    stamp = str(time.time_ns())
     epc_code = rfid_epc_code(item)
     visible_code = display_code(item)
     human = print_raster_image(human_label_image(item, ai=ai, measurement=measurement))
@@ -483,17 +481,36 @@ def print_item_label_set(
     )
     human_preview = save_preview(human, f"label_human_{epc_code}_{stamp}.png")
     code_preview = save_preview(coded, f"label_code_{epc_code}_{stamp}.png")
-    if not dry_run:
-        print_label_image(human, printer_name, "O.R.B.I.T. human label")
-        print_label_image(coded, printer_name, "O.R.B.I.T. AR QR label")
-    return {
+    receipt = {
         "code": visible_code,
         "epc_code": epc_code,
         "human_preview": str(human_preview),
         "code_preview": str(code_preview),
-        "printed": not dry_run,
+        "human_queued": False,
+        "code_queued": False,
+        "printed": False,  # legacy field, only means all requested jobs queued
+        "dry_run": dry_run,
         "rfid_payload": rfid_payload(item, homebox_url),
     }
+    if not dry_run:
+        if not (print_human or print_code):
+            raise ValueError("未选择要打印的标签")
+        for key, enabled, image, title in [
+            ("human", print_human, human, "O.R.B.I.T. human label"),
+            ("code", print_code, coded, "O.R.B.I.T. AR QR label"),
+        ]:
+            if not enabled:
+                continue
+            try:
+                print_label_image(image, printer_name, title)
+            except Exception as exc:
+                receipt["error"] = f"{key} 排队失败或结果未知，请核对打印队列。{exc}"
+                break
+            receipt[key + "_queued"] = True
+            if on_progress:
+                on_progress(dict(receipt))
+        receipt["printed"] = "error" not in receipt
+    return receipt
 
 
 def rfid_payload(item: dict, homebox_url: str) -> dict:
@@ -510,7 +527,7 @@ def rfid_payload(item: dict, homebox_url: str) -> dict:
 def build_parser():
     parser = argparse.ArgumentParser(description="Print O.R.B.I.T. 40x20mm TSC labels.")
     parser.add_argument("--printer", default=DEFAULT_PRINTER)
-    parser.add_argument("--homebox-url", default=os.getenv("HOMEBOX_URL", "http://192.168.31.3:3100"))
+    parser.add_argument("--homebox-url", default=os.getenv("HOMEBOX_URL", "http://127.0.0.1:3100"))
     parser.add_argument("--item-json", help="JSON file containing item/ai/measurement data")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--test", action="store_true", help="Print a single harmless printer test label")
@@ -521,23 +538,27 @@ def main():
     args = build_parser().parse_args()
     if args.item_json:
         data = json.loads(Path(args.item_json).read_text(encoding="utf-8"))
-        item = data.get("item") or data.get("ai") or data
+        item = data.get("item") or data
         ai = data.get("ai") or {}
         measurement = data.get("measurement") or {}
     else:
-        item = {"id": "PRINT-TEST", "assetId": "PRINT-TEST", "name": "O.R.B.I.T. 打印测试"}
+        item = {"id": "PRINT-TEST", "name": "O.R.B.I.T. 打印测试"}
         ai = {"name": item["name"], "category": "系统测试", "model": "40x20"}
         measurement = {"weight_g": 0}
     if args.test:
-        image = human_label_image(item, ai=ai, measurement=measurement)
+        image = human_label_image({"name": "O.R.B.I.T. 打印测试"}, ai={}, measurement={})
         preview = save_preview(image, f"label_print_test_{time.strftime('%Y%m%d-%H%M%S')}.png")
         if not args.dry_run:
             print_label_image(image, args.printer, "O.R.B.I.T. print test")
         print(json.dumps({"preview": str(preview), "printed": not args.dry_run}, ensure_ascii=False, indent=2))
         return 0
+    if not args.dry_run:
+        from homebox import HomeboxClient
+        client = HomeboxClient.from_env(args.homebox_url)
+        item = client.verify_asset_binding(item.get("id"), rfid_epc_code(item))
     result = print_item_label_set(item, ai=ai, measurement=measurement, homebox_url=args.homebox_url, printer_name=args.printer, dry_run=args.dry_run)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return 1 if result.get("error") else 0
 
 
 if __name__ == "__main__":

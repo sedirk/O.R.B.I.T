@@ -61,7 +61,7 @@
       <div class="controls">
         <button id="capture" class="button secondary"><span>□</span>拍照</button>
         <button id="identifySelection" class="button primary"><span>▣</span>识别物品</button>
-        <button id="scanWrite" class="button danger"><span>●</span>入库</button>
+        <button id="scanWrite" class="button danger" disabled><span>●</span><span id="commitLabel">入库</span></button>
         <button id="labelPreviewButton" class="button secondary"><span>▥</span>预览标签</button>
         <button id="labelWrite" class="button primary"><span>▤</span>写标签</button>
         <button id="importRecord" class="button secondary"><span>▣</span>导入记录</button>
@@ -69,6 +69,10 @@
         <button id="diagnose" class="button secondary"><span>◇</span>诊断</button>
         <button id="resetSelection" class="button secondary"><span>□</span>重置框</button>
         <button id="cancel" class="button ghost"><span>×</span>取消</button>
+      </div>
+      <div id="workflowNotice" class="review-note" role="status" hidden>
+        <span id="workflowText"></span>
+        <button id="reloadTask" class="mini-button" hidden>载入最新任务</button>
       </div>
 
       <div class="result-surface">
@@ -98,16 +102,22 @@
             <span class="label">待确认物品</span>
             <strong id="editorStatus">识别后可编辑</strong>
           </div>
+          <button id="savePending" class="mini-button" title="保存当前记录和表单">存档</button>
           <button id="discardPending" class="mini-button">清除</button>
         </div>
+        <div id="commitStatus" class="review-note" role="status" hidden></div>
+        <div id="labelStatus" class="review-note" role="status" hidden></div>
+        <div id="measurements" class="evidence" hidden></div>
         <div class="form-grid">
           <label>名称<input id="fieldName" autocomplete="off"></label>
           <label>分类<input id="fieldCategory" autocomplete="off"></label>
           <label>制造商/品牌<input id="fieldManufacturer" autocomplete="off"></label>
           <label>型号<input id="fieldModel" autocomplete="off"></label>
           <label>数量<input id="fieldQuantity" type="number" min="1" step="1"></label>
-          <label>重量 g<input id="fieldWeight" type="number" step="0.1"></label>
-          <label>尺寸<input id="fieldSize" autocomplete="off"></label>
+          <label>确认重量 g<input id="fieldWeight" type="number" min="0" step="any" placeholder="留空则不记录"></label>
+          <label>确认宽度 mm<input id="fieldWidth" type="number" min="0" step="any"></label>
+          <label>确认高度 mm<input id="fieldHeight" type="number" min="0" step="any"></label>
+          <label>AI 尺寸建议<input id="fieldSize" readonly placeholder="暂无建议"></label>
           <label>资产编号<input id="fieldAssetCode" autocomplete="off" placeholder="YYMMDDNNNN"></label>
           <label class="span-2">分类标签
             <div class="combo-row">
@@ -117,14 +127,16 @@
               </select>
             </div>
           </label>
-          <label class="span-2">建议位置
+          <div id="tagSuggestions" class="span-2 evidence" hidden></div>
+          <label class="span-2">存放位置
             <div class="combo-row">
-              <input id="fieldLocation" autocomplete="off">
+              <input id="fieldLocation" autocomplete="off" placeholder="选择完整路径或输入位置">
               <select id="fieldLocationSelect">
                 <option value="">选择已有位置</option>
               </select>
             </div>
           </label>
+          <div id="locationSuggestions" class="span-2 evidence" hidden></div>
           <label class="span-2">描述<textarea id="fieldDescription"></textarea></label>
           <label class="span-2">识别依据<textarea id="fieldReasoning"></textarea></label>
         </div>
@@ -132,7 +144,7 @@
           <div class="label-preview-head">
             <div>
               <span class="label">打印预览</span>
-              <strong id="labelPreviewTitle">最终物理打印效果</strong>
+              <strong id="labelPreviewTitle">打印预览</strong>
             </div>
             <button id="labelPreviewRefresh" class="mini-button" type="button">刷新预览</button>
           </div>
@@ -196,6 +208,7 @@
             </div>
           </div>
           <div class="find-result-group" data-find-panel="rfid" hidden>
+            <div id="inventoryStatus" class="evidence" role="status" hidden></div>
             <div id="findRfidResults" class="find-list">
               <div class="empty-state">点击扫 RFID 读取附近标签</div>
             </div>
@@ -303,6 +316,7 @@
             </div>
             <div class="module-actions">
               <button id="cameraProbe" class="mini-button">测试辅助相机</button>
+              <img id="cameraProbeImage" alt="辅助相机测试图" hidden>
             </div>
             <div class="kv module-kv compact-kv">
               <span>状态</span><strong id="cameraAuxState">--</strong>
@@ -320,12 +334,8 @@
                 </div>
               </label>
               <label class="span-2">局域网地址
-                <input id="ollamaLanHost" class="host-input full" list="ollamaHosts" value="192.168.31.164:11434" disabled>
+                <input id="ollamaLanHost" class="host-input full" placeholder="输入主机名或 IP，可附端口" disabled>
               </label>
-              <datalist id="ollamaHosts">
-                <option value="192.168.31.164:11434"></option>
-                <option value="192.168.31.164"></option>
-              </datalist>
               <label>云端协议
                 <select id="cloudProvider">
                   <option value="openai">OpenAI</option>
@@ -336,7 +346,7 @@
                 <input id="cloudApiBase" class="host-input full" value="https://api.openai.com/v1">
               </label>
               <label class="span-2">云端 API Key
-                <input id="cloudApiKey" type="password" autocomplete="off" placeholder="保存到本机本地配置">
+                <input id="cloudApiKey" type="password" autocomplete="off" placeholder="新密钥仅在服务运行期间使用">
               </label>
               <label class="span-2">模型
                 <select id="model">
@@ -409,7 +419,7 @@
             </div>
             <div class="module-actions">
               <button id="rfidProbe" class="mini-button">探测 RFID</button>
-              <button id="rfidRelease" class="mini-button">释放串口</button>
+              <button id="rfidRelease" class="mini-button">检查串口占用</button>
             </div>
             <div class="kv module-kv">
               <span>状态</span><strong id="rfidConfigState">--</strong>
@@ -422,7 +432,7 @@
           <section class="module-page" data-module-page="homebox">
             <div class="settings-grid">
               <label class="span-2">Homebox URL
-                <input id="homeboxConfigUrl" class="host-input full" value="http://192.168.31.3:3100">
+                <input id="homeboxConfigUrl" class="host-input full" value="http://127.0.0.1:3100">
               </label>
               <label>账号
                 <input id="homeboxUsername" class="host-input full" autocomplete="username">
@@ -433,6 +443,7 @@
               <label class="span-2">Token
                 <input id="homeboxToken" class="host-input full" type="password" autocomplete="off">
               </label>
+              <div class="span-2 evidence">新密码和令牌仅在服务运行期间使用，旧配置中的凭据保留。</div>
             </div>
             <div class="kv module-kv">
               <span>服务</span><strong id="homeboxUrl">--</strong>
@@ -462,15 +473,20 @@
         <button id="rfidConfirmClose" class="mini-button">取消</button>
       </div>
       <div class="modal-body">
+        <div id="rfidItem" class="confirm-item"></div>
         <div class="rfid-target">
-          <span>将写入</span>
+          <span>拟写 EPC</span>
           <strong id="rfidTargetCode">--</strong>
         </div>
-        <div id="rfidTagList" class="rfid-tag-list"></div>
+        <div id="rfidTagList" class="rfid-tag-list" role="status"></div>
+        <label class="check-field">
+          <input id="rfidIsolated" type="checkbox" disabled>
+          <span>我已核对实物，读头范围内仅有这一张标签</span>
+        </label>
       </div>
       <div class="modal-actions">
         <button id="rfidConfirmRefresh" class="mini-button">重新盘点</button>
-        <button id="rfidConfirmWrite" class="button primary">确认写入选中标签</button>
+        <button id="rfidConfirmWrite" class="button primary" disabled>确认写入</button>
       </div>
     </div>
   </div>
@@ -482,10 +498,16 @@
         <button id="labelOptionsClose" class="mini-button">取消</button>
       </div>
       <div class="modal-body">
+        <div id="labelItem" class="confirm-item"></div>
+        <div id="labelHistory" class="evidence"></div>
         <div class="label-option-list">
           <label class="check-field">
             <input id="labelPrintPet" type="checkbox" checked>
-            <span>PET 标签</span>
+            <span>人读 PET</span>
+          </label>
+          <label class="check-field">
+            <input id="labelPrintCode" type="checkbox">
+            <span>编码 PET</span>
           </label>
           <label class="check-field">
             <input id="labelWriteRfid" type="checkbox" checked>

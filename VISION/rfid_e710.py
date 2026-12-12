@@ -113,7 +113,9 @@ def parse_inventory_payload(payload: bytes) -> E710Tag | None:
 
 
 def normalize_epc_hex(value: str) -> str:
-    text = "".join(ch for ch in str(value or "").upper() if ch in "0123456789ABCDEF")
+    text = "".join(str(value or "").upper().split())
+    if any(ch not in "0123456789ABCDEF" for ch in text):
+        raise E710Error("invalid EPC hex")
     if not text:
         raise E710Error("empty EPC hex")
     if len(text) % 4 != 0:
@@ -154,6 +156,7 @@ class E710Reader:
             self.serial.reset_input_buffer()
             self.serial.reset_output_buffer()
         except Exception as exc:
+            self.close()
             raise E710Error(f"open {self.port} @ {self.baudrate} failed: {exc}") from exc
 
     def close(self) -> None:
@@ -263,7 +266,7 @@ class E710Reader:
                 errors.append(self._error_text(frame.payload[-3]))
         if not frames:
             raise E710Error("write command returned no response")
-        if not success:
+        if not success or errors:
             raise E710Error("; ".join(errors) or "write command did not confirm success")
         return {"written": True, "frames": raw_frames}
 
@@ -303,15 +306,27 @@ class E710Reader:
         verify: bool = True,
     ) -> dict:
         epc_hex = normalize_epc_hex(epc_hex)
-        password = bytes.fromhex(normalize_epc_hex(password_hex).zfill(8)[-8:])
-        before = self.inventory_once(repeat=1, wait_s=1.2)
-        before_tags = before.get("tags", [])
-        if require_single and len(before_tags) != 1:
-            raise E710Error(f"expected exactly one tag before write, found {len(before_tags)}")
-        if expected_current_epc:
-            expected = normalize_epc_hex(expected_current_epc)
-            if expected not in {tag.get("epc") for tag in before_tags}:
-                raise E710Error(f"target EPC {expected} was not seen before write")
+        if not require_single or not expected_current_epc or not verify:
+            raise E710Error("必须隔离单张标签、指定原 EPC 并开启回读")
+        expected = normalize_epc_hex(expected_current_epc)
+        password = bytes.fromhex(normalize_epc_hex(password_hex))
+
+        # EPC 去重无法辨别同码实体，仍需操作者物理隔离单张标签。
+        def isolated_read():
+            sample = self.inventory_once(repeat=1, wait_s=1.2)
+            tags = sample.get("tags") or []
+            if sample.get("errors") or len(tags) != 1:
+                raise E710Error(f"请只放一张标签，当前读到 {len(tags)} 个 EPC 或读头异常")
+            return sample, normalize_epc_hex(tags[0].get("epc"))
+
+        for _ in range(2):
+            before, seen = isolated_read()
+            if seen != expected:
+                raise E710Error("原 EPC 已变化，请重新盘点确认")
+        if expected == epc_hex:
+            return {"written": False, "verified": True, "verify_only": True,
+                    "epc_hex": epc_hex, "epc_ascii": self._ascii_epc(epc_hex),
+                    "before": before, "after": before}
 
         match_result = None
         cancel_result = None
@@ -338,21 +353,21 @@ class E710Reader:
                     cancel_error = str(exc)
 
         after = None
-        verified = False
-        if verify:
-            time.sleep(0.25)
-            for _ in range(3):
-                after = self.inventory_once(repeat=1, wait_s=1.0)
-                if epc_hex in {tag.get("epc") for tag in after.get("tags", [])}:
-                    verified = True
-                    break
-                time.sleep(0.2)
-            if not verified:
-                raise E710Error(f"write response succeeded but EPC {epc_hex} was not verified")
+        error = cancel_error
+        if not error:
+            try:
+                for _ in range(2):
+                    time.sleep(0.2)
+                    after, seen = isolated_read()
+                    if seen != epc_hex:
+                        raise E710Error("原码未消失或新 EPC 未稳定出现")
+            except Exception as exc:
+                error = str(exc) or "回读失败"
 
         return {
             "written": True,
-            "verified": verified,
+            "verified": not error,
+            "error": f"设备已应答，待复核：{error}" if error else None,
             "epc_hex": epc_hex,
             "epc_ascii": self._ascii_epc(epc_hex),
             "before": before,

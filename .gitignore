@@ -21,9 +21,10 @@ VISION/intake_records/
 *.bmp
 !docs/
 !docs/assets/
-!docs/assets/*.png
-!docs/assets/*.jpg
-!docs/assets/*.jpeg
+!docs/assets/finder-demo.png
+*.orbit-intake.json
+*.sqlite3*
+*.sqlite.lock
 
 # Downloaded driver archives/extractions
 VISION/drivers/

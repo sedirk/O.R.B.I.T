@@ -1,9 +1,7 @@
 $ErrorActionPreference = "Stop"
 
-$python = "$env:USERPROFILE\.conda\envs\orbit\python.exe"
-if (-not (Test-Path $python)) {
-    throw "orbit conda environment not found. Expected: $python"
-}
+. (Join-Path $PSScriptRoot "resolve_orbit_python.ps1")
+$python = Resolve-OrbitPython
 
 $env:OLLAMA_MODEL = "gemma3:4b"
 $env:OLLAMA_NUM_GPU = "36"
@@ -12,7 +10,7 @@ $env:OLLAMA_NUM_PREDICT = "192"
 $env:OLLAMA_TIMEOUT = "150"
 $env:OLLAMA_KEEP_ALIVE = "15m"
 $env:OLLAMA_API_URL = "http://127.0.0.1:11434/api/chat"
-$env:HOMEBOX_URL = "http://192.168.31.3:3100"
+if (-not $env:HOMEBOX_URL) { $env:HOMEBOX_URL = "http://127.0.0.1:3100" }
 $env:ORBIT_SCAN_MODE = "auto"
 $env:ORBIT_SEGMENT_MAX_SIZE = "960"
 $env:ORBIT_SCALE_AI_ROTATE = "180"

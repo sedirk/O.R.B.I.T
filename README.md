@@ -4,7 +4,9 @@
 
 O.R.B.I.T. 是一个面向工作室、实验室和零件仓的半自动物品管理平台。它把 RGB-D/USB 摄像头、电子秤、本机/局域网/云端视觉语言模型、Homebox、PET 标签打印机和 RFID 读写器接到同一个网页 GUI 中，用一条可确认、可恢复、可追溯的流程完成入库和找物。
 
-![O.R.B.I.T. 网页控制台](docs/assets/orbit-web-console.png)
+[v0.2.0 升级与恢复说明](docs/releases/v0.2.0.md) · [离线回归测试](#离线回归测试)
+
+![O.R.B.I.T. 找物界面，使用模拟库存与设备](docs/assets/finder-demo.png)
 
 当前版本的重点是两种模式：
 
@@ -14,17 +16,17 @@ O.R.B.I.T. 是一个面向工作室、实验室和零件仓的半自动物品管
 
 ## 当前能力
 
-- 网页控制台默认监听 `0.0.0.0:8765`，局域网设备可通过本机 IP 访问。
+- 网页控制台默认只监听本机 `127.0.0.1:8765`，可按需启用局域网访问。
 - 主相机用于俯拍识别和尺寸估算，当前优先支持 Intel RealSense D435i 的 RGB-D 数据。
 - 辅助相机可配置为任意 USB 摄像头，用于补充侧面、品牌、型号和标签信息。
 - 图像分割模式支持 `auto`、`scale`、`macro`、`full`、`furniture`，默认使用 `auto`。
 - 支持自动框选加手动确认；识别前的最终框选由用户确认，避免把称盘、背景杂物或辅助视角误当作目标。
-- 电子秤通过串口读取重量，重量不从图像或 AI 结果推断。
+- 电子秤通过串口读取重量。采集时只采纳两秒内的稳定读数，人工修正与原始测量分开保留。
 - AI 支持本机 Ollama、局域网 Ollama 和 OpenAI 兼容云端接口；GUI 可读取当前服务上的模型列表，并选择图像降采样策略。
 - Homebox 支持登录、读取已有标签和位置、严格复用已有标签/位置、创建物品、上传照片、写入自定义字段。
 - 若输入了 Homebox 中不存在的位置，GUI 会要求确认后再创建新位置，避免 Homebox 500 错误。
 - 标签模块支持 40 mm x 20 mm PET 标签预览和打印：人读标签、AR/QR 标签、RFID EPC；预览使用与 TSPL 相同的 1-bit 点阵，并按黑色 PET、白色碳带显示物理成品效果。
-- RFID 模块支持 E710/IE701 串口读写、盘点候选标签、按 RSSI 默认选中最强标签、写入前确认、写入后复读校验。
+- RFID 模块支持 E710/IE701 串口读写、盘点候选标签、单签隔离写入和连续回读校验。RSSI 仅用于辅助找物。
 - 找物模式将 Homebox 数据库检索和 RFID 盘点拆成独立标签页，RFID 盘点不会覆盖数据库搜索结果。
 - 每次 Homebox 入库和写标签会保存本地 `.orbit-intake.json` 记录，可在 GUI 中导入恢复当时的物品状态。
 
@@ -49,7 +51,10 @@ O.R.B.I.T. 是一个面向工作室、实验室和零件仓的半自动物品管
 | `VISION/main.py` | 命令行入口，包含诊断、拍照、识别、称重、RFID 等命令 |
 | `VISION/vision.py` | 图像采集、分割、框选、曝光补偿、尺寸估算和 AI 数据规范化 |
 | `VISION/scale.py` | 电子秤串口读取 |
-| `VISION/homebox.py` | Homebox API 客户端 |
+| `VISION/homebox.py` | Homebox API、资产绑定、详情与照片续作 |
+| `VISION/inventory.py` | 库存分页索引、编号预留与本机 SQLite 操作记录 |
+| `VISION/intake.py` | 待办字段校验、原始测量与人工修正 |
+| `tests/` | 离线回归用例与测试依赖 |
 | `VISION/labels.py` | 标签预览、TSPL 生成、打印、二维码和 RFID EPC 编码 |
 | `VISION/rfid_e710.py` | E710/IE701 串口协议封装 |
 | `VISION/start_web_gui.ps1` | Windows 一键启动网页 GUI |
@@ -80,7 +85,7 @@ conda activate orbit
 建议通过环境变量配置外部服务、串口和私人信息，不要把账号密码写进仓库。
 
 ```powershell
-$env:HOMEBOX_URL = "http://192.168.31.3:3100"
+$env:HOMEBOX_URL = "http://127.0.0.1:3100"
 $env:HOMEBOX_USERNAME = "<homebox account>"
 $env:HOMEBOX_PASSWORD = "<homebox password>"
 
@@ -101,7 +106,9 @@ $env:ORBIT_LABEL_STOCK_COLOR = "#000000"
 $env:ORBIT_LABEL_RIBBON_COLOR = "#FFFFFF"
 ```
 
-启动 GUI：
+启动脚本会查找 Conda 的 `orbit` 环境。自定义环境可在激活后运行 `$env:ORBIT_PYTHON = (Get-Command python).Source`。网页新输入的密码和密钥只保存在当前进程。旧配置可能保留同一服务的凭据，请妥善保管 `VISION/orbit_runtime.local.json`。
+
+运行以下命令启动网页控制台。
 
 ```powershell
 .\VISION\start_web_gui.ps1
@@ -110,7 +117,7 @@ $env:ORBIT_LABEL_RIBBON_COLOR = "#FFFFFF"
 或直接启动：
 
 ```powershell
-python .\VISION\web_gui.py --host 0.0.0.0 --port 8765
+python .\VISION\web_gui.py --host 127.0.0.1 --port 8765
 ```
 
 本机访问：
@@ -119,7 +126,7 @@ python .\VISION\web_gui.py --host 0.0.0.0 --port 8765
 http://127.0.0.1:8765
 ```
 
-局域网访问：
+控制台没有独立登录保护。仅限可信局域网，启动前可设置 `$env:ORBIT_WEB_HOST` 为工作站的局域网地址，重启服务后访问下列地址。
 
 ```text
 http://<本机局域网 IP>:8765
@@ -137,11 +144,11 @@ Start-Process powershell -Verb RunAs -ArgumentList "-ExecutionPolicy Bypass -Fil
 2. 将物品放到电子秤称盘上，等待重量稳定。
 3. 点击拍照，确认主相机和辅助相机画面正常。
 4. 调整绿色框选，使其覆盖完整待入库物品。
-5. 点击识别，系统将主视角、框选信息、辅助视角和电子秤重量传给视觉模型。
+5. 点击识别。云端模式确认后发送框选裁图、可用测量值和分类候选。整图上下文、辅图及库位默认省略。命令行可用 `--ai-send-context` 和 `--ai-send-locations` 分别启用。
 6. 在 GUI 中编辑名称、分类、品牌、型号、数量、重量、尺寸、标签、位置、描述和识别依据。
-7. 点击入库，将物品写入 Homebox。写入后属性不会立刻清空，方便继续打标签或补救。
+7. 同名库位按完整路径选择。核对新增分类后提交。出现中断时保留原记录，按进度补做详情或照片。
 8. 预览标签，确认内容和二维码尺寸。
-9. 点击写标签，按配置打印 PET 标签并写入 RFID 标签。
+9. 隔离单张 RFID 标签，核对物品、编号、原 EPC 和新 EPC，再确认打印或写签。
 10. 写入完成后可点击清除，进入下一个物品。
 
 ## 找物流程
@@ -155,7 +162,7 @@ Start-Process powershell -Verb RunAs -ArgumentList "-ExecutionPolicy Bypass -Fil
 
 RFID 盘点结果按已匹配物品优先、RSSI 强度优先排序；未匹配标签会保留 EPC、RSSI 和天线信息，方便判断附近是否有未登记或旧规范标签。
 
-找物模式仍在迭代，后续计划接入更完整的位置树、批量盘点和数字孪生场景。
+盘点会区分未登记、重复码、无效编号、库存未查全和服务不可用。无法核实唯一绑定时不追踪，切换目标后旧请求的结果会被忽略。
 
 ## Homebox 约定
 
@@ -164,8 +171,8 @@ RFID 盘点结果按已匹配物品优先、RSSI 强度优先排序；未匹配�
 - `modelNumber`：真实型号或规格，不要把品牌重复写入型号。
 - `tags`：作为性质分类使用，优先逐字严格复用 Homebox 已有标签。
 - `suggested_location`：优先逐字严格复用 Homebox 已有位置；不存在时需确认创建。
-- `weight`：只来自电子秤。
-- `measured_size`：来自框选和深度估算，仅作辅助参考。
+- `weight` 采用有效秤值或人工确认值，可清空。
+- `measured_size` 采用可靠深度估算或人工确认的尺寸，原始结果另存。
 - `notes`：保存 AI 推理依据、入库时间、尺寸和识别上下文。
 
 `General`、`AI识别`、`O.R.B.I.T.` 等系统或测试来源标签不应作为正式业务分类标签。
@@ -189,7 +196,7 @@ YYMMDDNNNN
 这样 `ORB-` 只作为人读显示前缀，不占用 RFID EPC 字节；RFID 与 Homebox 仍保持同一个可互相推导的底层编号。
 
 - 人读 PET 标签：物品名、品牌/型号、重量、尺寸、分类标签、位置和显示码。
-- AR/QR PET 标签：所有者姓名与电话、物品名、显示码、AR ID 图形和 Homebox 物品页二维码。
+- AR/QR PET 标签：所有者姓名与电话、物品名、显示码、ArUco 定位标记和 Homebox 物品页二维码。标记可能重复，身份以完整编号和物品 ID 为准。
 - RFID 标签：写入 96-bit EPC 范围内的纯数字资产码，默认 10 bytes / 80 bits。
 
 二维码当前只写入 Homebox 物品页 URL：
@@ -198,14 +205,16 @@ YYMMDDNNNN
 http://<homebox-host>/item/<item-id>
 ```
 
-RFID 写入前会先盘点标签并弹出确认页。请尽量保证天线前只有目标标签；若读到多个标签，默认选中 RSSI 最强的标签。
+正式写签要求十位有效编号与物品 ID 在当前 Homebox 实例唯一对应。缺失、重复、截断或无法核对时停止。旧 EPC 属于另一物品时禁止覆盖。隔离实物仍需人工确认，多个实体可能带相同的 EPC。
+
+写入前后分别连续盘点。原 EPC 与新 EPC 相同只补验，不重复写入。回读不明确时先核对原标签。打印结果仅代表送入队列，请检查实际出纸后再决定是否补印。
 
 ## 入库记录
 
 GUI 会在以下时机保存 `.orbit-intake.json`：
 
 - Homebox 入库成功后。
-- PET/RFID 标签写入成功后。
+- 打印入队、写签、部分成功或中断后。
 - 用户手动保存当前入库状态时。
 
 记录文件包含 GUI 可恢复状态、Homebox 物品摘要、标签/RFID 写入结果和相关运行时文件索引。格式包含 `schema`、`schema_version`、`min_reader_schema_version`，用于后续版本兼容。
@@ -218,6 +227,8 @@ VISION/intake_records/
 
 该目录默认在 `.gitignore` 中排除，因为记录中可能包含内网 Homebox URL、物品信息、图片路径和本地硬件状态。
 
+在网页中点「导入记录」可选择存档，或从同一工作站的 `VISION/logs/` 中选择已识别的 `orbit_scan_*.json`。保留本机 `VISION/intake_records/homebox.sqlite3` 和原图。创建或上传结果未知时先核对 Homebox，避免把同一实物重新拍成下一件。
+
 ## 常用命令
 
 系统诊断：
@@ -229,7 +240,7 @@ python .\VISION\main.py diagnose
 读取电子秤：
 
 ```powershell
-python .\VISION\main.py scale --port COM9
+python .\VISION\main.py scale --scale-port COM9
 ```
 
 读取 RFID：
@@ -241,7 +252,7 @@ python .\VISION\main.py rfid-read --rfid-port COM3
 写入 RFID EPC：
 
 ```powershell
-python .\VISION\main.py rfid-write --rfid-port COM3 --epc-hex 32363037303630303031
+python .\VISION\main.py rfid-write --rfid-port COM3 --epc-hex 32363037303630303031 --target-epc <原EPC十六进制> --item-id <Homebox物品ID>
 ```
 
 拍摄主相机图像：
@@ -255,6 +266,24 @@ python .\VISION\main.py capture
 ```powershell
 python .\VISION\main.py run
 ```
+
+已预留编号的操作可使用原始采集结果文件名续作。执行前请把示例中的占位符换成实际值。
+
+```powershell
+python .\VISION\main.py resume-intake --result-name orbit_scan_<采集ID>.json
+```
+
+## 离线回归测试
+
+在仓库根目录、已激活的工作站 Conda 环境中运行以下命令。前端测试使用 Node.js 22 或更高版本，无需安装 npm 包。
+
+```powershell
+python -B -X utf8 -m unittest discover -s tests -v
+node --check VISION/web/app.js
+node --test tests/test_web.cjs
+```
+
+仅做离线开发时，可在单独的 Python 3.11 环境中安装 `python -m pip install -r tests/requirements.txt`。该文件使用无界面版 OpenCV，避免与工作站的 OpenCV 混装。
 
 ## 隐私和开源注意事项
 
@@ -274,6 +303,7 @@ rg -n "HOMEBOX_PASSWORD|HOMEBOX_TOKEN|password|token|secret" .
 
 ## 已知限制
 
+- 编号预留保护共享同一操作记录的单工作站。多工作站同时建档需要服务端统一分配或唯一约束。
 - D435i 深度分割对黑色、透明、反光和复杂背景物体不稳定，仍需要人工框选确认。
 - RealSense 硬件 ROI 曝光在部分设备组合上可能返回 `Invalid parameter`，当前主要使用软件曝光补偿和图像增强。
 - 本机 4GB 显存运行视觉语言模型速度有限，正式入库建议使用局域网高显存 GPU 主机上的 Ollama 或 OpenAI 兼容云端模型。

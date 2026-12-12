@@ -4,11 +4,12 @@ import os
 import time
 
 from homebox import HomeboxClient, HomeboxError
+from inventory import inventory_rows
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description="Probe Homebox read/write/delete capabilities.")
-    parser.add_argument("--homebox-url", default=os.getenv("HOMEBOX_URL", "http://192.168.31.3:3100"))
+    parser.add_argument("--homebox-url", default=os.getenv("HOMEBOX_URL", "http://127.0.0.1:3100"))
     parser.add_argument("--homebox-token", default=os.getenv("HOMEBOX_TOKEN"))
     parser.add_argument("--homebox-username", default=os.getenv("HOMEBOX_USERNAME"))
     parser.add_argument("--homebox-password", default=os.getenv("HOMEBOX_PASSWORD"))
@@ -43,7 +44,8 @@ def main():
     items = client.list_items(page_size=5)
     print(f"tags: {len(tags)}")
     print(f"locations: {len(locations)}")
-    print(f"items page: {len(items.get('items') or [])} / total={items.get('total')}")
+    total = items.get("total") if isinstance(items, dict) else None
+    print(f"items page: {len(inventory_rows(items))} / total={total}")
 
     suggestion = client.suggest_tags_and_locations(
         {
@@ -61,7 +63,6 @@ def main():
         return 0
 
     suffix = time.strftime("%Y%m%d-%H%M%S")
-    existing_tag_ids = {tag.get("id") for tag in tags}
     tag = None
     location = None
     item = None
@@ -97,15 +98,6 @@ def main():
                     print(f"delete tag: {client.delete_tag(tag['id'])}")
                 except HomeboxError as exc:
                     print(f"delete tag failed: {exc}")
-            for created_tag in client.get_tags():
-                if (
-                    created_tag.get("id") not in existing_tag_ids
-                    and str(created_tag.get("name") or "").startswith("O.R.B.I.T. Probe")
-                ):
-                    try:
-                        print(f"delete probe category tag: {client.delete_tag(created_tag['id'])}")
-                    except HomeboxError as exc:
-                        print(f"delete probe category tag failed: {exc}")
             if location and location.get("id"):
                 try:
                     print(f"delete location: {client.delete_location(location['id'])}")

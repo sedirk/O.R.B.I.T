@@ -1,9 +1,13 @@
+from contextlib import contextmanager
+from copy import deepcopy
+from functools import wraps
+import hashlib
+import math
 import json
 import locale
 import os
 import queue
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -16,9 +20,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 import requests
 import cv2
 
+from intake import apply_edits
+from inventory import inventory_rows
 from homebox import HomeboxClient, HomeboxError
 from labels import canonical_asset_code, display_code, item_url, print_item_label_set, rfid_epc_code, rfid_epc_hex, rfid_payload
-from rfid_e710 import E710Error, E710Reader
+from rfid_e710 import E710Error, E710Reader, normalize_epc_hex
 from scale import ElectronicScaleReader
 
 try:
@@ -35,9 +41,9 @@ INTAKE_RECORD_DIR = ROOT / "intake_records"
 INTAKE_RECORD_SCHEMA = "orbit.intake_record"
 INTAKE_RECORD_VERSION = 1
 
-DEFAULT_HOST = os.getenv("ORBIT_WEB_HOST", "0.0.0.0")
+DEFAULT_HOST = os.getenv("ORBIT_WEB_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.getenv("ORBIT_WEB_PORT", "8765"))
-DEFAULT_HOMEBOX_URL = os.getenv("HOMEBOX_URL", "http://192.168.31.3:3100")
+DEFAULT_HOMEBOX_URL = os.getenv("HOMEBOX_URL", "http://127.0.0.1:3100")
 DEFAULT_OLLAMA_URL = os.getenv("OLLAMA_API_URL", "http://127.0.0.1:11434/api/chat")
 DEFAULT_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:4b")
 DEFAULT_AI_TARGET = os.getenv("ORBIT_AI_TARGET", "local")
@@ -170,12 +176,25 @@ def config_bool(value, default: str = "0") -> str:
     return default
 
 
+def startup_credentials(homebox_url, api_base, provider):
+    # Environment overrides must not repurpose credentials from the previous
+    # workstation configuration. Provider-specific keys stay on their default API.
+    legacy = LOCAL_RUNTIME_CONFIG
+    same_homebox = str(legacy.get("homebox_url") or "").rstrip("/") == homebox_url
+    same_api = (legacy.get("cloud_provider", "openai") == provider and
+                normalize_openai_base_url(legacy.get("ai_api_base"), provider) == api_base)
+    keys = ("homebox_token", "homebox_username", "homebox_password")
+    result = {k: os.getenv(k.upper()) or (legacy.get(k) if same_homebox else "") or "" for k in keys}
+    api_key = os.getenv("ORBIT_AI_API_KEY")
+    if not api_key and api_base == default_cloud_base(provider):
+        api_key = os.getenv("GEMINI_API_KEY" if provider == "gemini" else "OPENAI_API_KEY")
+    result["ai_api_key"] = api_key or (legacy.get("ai_api_key") if same_api else "") or ""
+    return result
+
+
 CONFIG_LOCK = threading.Lock()
 RUNTIME_CONFIG = {
     "homebox_url": config_default("homebox_url", "HOMEBOX_URL", DEFAULT_HOMEBOX_URL).rstrip("/"),
-    "homebox_token": config_default("homebox_token", "HOMEBOX_TOKEN", ""),
-    "homebox_username": config_default("homebox_username", "HOMEBOX_USERNAME", ""),
-    "homebox_password": config_default("homebox_password", "HOMEBOX_PASSWORD", ""),
     "ollama_url": normalize_ollama_chat_url(config_default("ollama_url", "OLLAMA_API_URL", DEFAULT_OLLAMA_URL)),
     "ollama_model": config_default("ollama_model", "OLLAMA_MODEL", DEFAULT_MODEL),
     "ai_target": config_default("ai_target", "ORBIT_AI_TARGET", infer_ai_target_from_ollama_url(config_default("ollama_url", "OLLAMA_API_URL", DEFAULT_OLLAMA_URL))),
@@ -184,7 +203,6 @@ RUNTIME_CONFIG = {
         config_default("ai_api_base", "ORBIT_AI_API_BASE", ""),
         config_default("cloud_provider", "ORBIT_CLOUD_PROVIDER", DEFAULT_CLOUD_PROVIDER),
     ),
-    "ai_api_key": config_default("ai_api_key", ["ORBIT_AI_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"], ""),
     "mode": config_default("mode", "ORBIT_SCAN_MODE", "auto"),
     "num_predict": config_default("num_predict", "OLLAMA_NUM_PREDICT", "192"),
     "image_max_size": config_default("image_max_size", "ORBIT_AI_IMAGE_MAX_SIZE", "0"),
@@ -202,6 +220,9 @@ RUNTIME_CONFIG = {
     "print_pet_labels": config_default("print_pet_labels", "ORBIT_PRINT_LABELS", "1"),
     "write_rfid_tags": config_default("write_rfid_tags", "ORBIT_WRITE_RFID", "1"),
 }
+RUNTIME_CONFIG.update(startup_credentials(
+    RUNTIME_CONFIG["homebox_url"], RUNTIME_CONFIG["ai_api_base"], RUNTIME_CONFIG["cloud_provider"]
+))
 
 
 def config_snapshot() -> dict:
@@ -243,16 +264,28 @@ def public_config(config: dict | None = None) -> dict:
 
 def save_local_runtime_config(config: dict) -> None:
     try:
+        secrets = {"homebox_password", "homebox_token", "ai_api_key"}
+        # A legacy credential must never be associated with a new endpoint on restart.
+        legacy = dict(LOCAL_RUNTIME_CONFIG)
+        for k in secrets:
+            endpoint = "ai_api_base" if k == "ai_api_key" else "homebox_url"
+            provider_changed = k == "ai_api_key" and legacy.get("cloud_provider", "openai") != config["cloud_provider"]
+            if provider_changed or legacy.get(endpoint) != config.get(endpoint):
+                legacy.pop(k, None)
         LOCAL_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema": "orbit.runtime_config",
             "version": 1,
             "updated_at": now_ms(),
-            "config": {key: config.get(key, "") for key in RUNTIME_CONFIG.keys()},
+            # Do not copy process credentials to disk. Preserve only existing legacy keys.
+            "config": {key: (legacy.get(key) if key in secrets else config.get(key, ""))
+                       for key in RUNTIME_CONFIG if key not in secrets or key in legacy},
         }
         tmp_path = LOCAL_CONFIG_PATH.with_name(f"{LOCAL_CONFIG_PATH.name}.tmp")
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp_path, LOCAL_CONFIG_PATH)
+        LOCAL_RUNTIME_CONFIG.clear()
+        LOCAL_RUNTIME_CONFIG.update(payload["config"])
     except Exception as exc:
         print(f"⚠️ 本地配置保存失败: {exc}")
 
@@ -261,9 +294,9 @@ def runtime_homebox_client(timeout: int = 20) -> HomeboxClient:
     config = config_snapshot()
     return HomeboxClient(
         config.get("homebox_url", DEFAULT_HOMEBOX_URL),
-        token=config.get("homebox_token") or os.getenv("HOMEBOX_TOKEN"),
-        username=config.get("homebox_username") or os.getenv("HOMEBOX_USERNAME"),
-        password=config.get("homebox_password") or os.getenv("HOMEBOX_PASSWORD"),
+        token=config.get("homebox_token"),
+        username=config.get("homebox_username"),
+        password=config.get("homebox_password"),
         timeout=timeout,
     )
 
@@ -399,41 +432,17 @@ def update_runtime_config(payload: dict) -> tuple[dict, bool]:
         if key in payload:
             updates[key] = config_bool(payload.get(key), previous.get(key, default))
 
+    if updates.get("homebox_url", previous["homebox_url"]) != previous["homebox_url"]:
+        for k in ("homebox_token", "homebox_password", "homebox_username"):
+            updates.setdefault(k, "")
+    if any(updates.get(k, previous[k]) != previous[k] for k in ("ai_api_base", "cloud_provider")):
+        updates.setdefault("ai_api_key", "")
     with CONFIG_LOCK:
         RUNTIME_CONFIG.update(updates)
         current = dict(RUNTIME_CONFIG)
 
-    os.environ["HOMEBOX_URL"] = current["homebox_url"]
-    if current.get("homebox_token"):
-        os.environ["HOMEBOX_TOKEN"] = current["homebox_token"]
-    if current.get("homebox_username"):
-        os.environ["HOMEBOX_USERNAME"] = current["homebox_username"]
-    if current.get("homebox_password"):
-        os.environ["HOMEBOX_PASSWORD"] = current["homebox_password"]
-    os.environ["ORBIT_AI_TARGET"] = current["ai_target"]
-    os.environ["ORBIT_CLOUD_PROVIDER"] = current["cloud_provider"]
-    os.environ["ORBIT_AI_PROVIDER"] = "ollama" if current["ai_target"] in {"local", "lan"} else current["cloud_provider"]
-    os.environ["ORBIT_AI_API_BASE"] = current["ai_api_base"]
-    if current.get("ai_api_key"):
-        os.environ["ORBIT_AI_API_KEY"] = current["ai_api_key"]
-    os.environ["OLLAMA_API_URL"] = current["ollama_url"]
-    os.environ["OLLAMA_MODEL"] = current["ollama_model"]
-    os.environ["ORBIT_SCAN_MODE"] = current["mode"]
-    os.environ["OLLAMA_NUM_PREDICT"] = current["num_predict"]
-    os.environ["ORBIT_AI_IMAGE_MAX_SIZE"] = current["image_max_size"]
-    os.environ["SCALE_PORT"] = current["scale_port"]
-    os.environ["SCALE_BAUD"] = current["scale_baud"]
-    os.environ["RFID_PORT"] = current["rfid_port"]
-    os.environ["ORBIT_AUX_CAMERA_ENABLED"] = current["aux_camera_enabled"]
-    os.environ["ORBIT_AUX_CAMERA_INDEX"] = current["aux_camera_index"]
-    os.environ["ORBIT_AUX_CAMERA_BACKEND"] = current["aux_camera_backend"]
-    os.environ["ORBIT_AUX_CAMERA_WIDTH"] = current["aux_camera_width"]
-    os.environ["ORBIT_AUX_CAMERA_HEIGHT"] = current["aux_camera_height"]
-    os.environ["ORBIT_AUX_CAMERA_CENTER_CROP"] = current["aux_camera_center_crop"]
-    os.environ["ORBIT_AUX_CAMERA_AUTO_EXPOSURE"] = current["aux_camera_auto_exposure"]
-    os.environ["ORBIT_AUX_CAMERA_WARMUP_SECONDS"] = current["aux_camera_warmup_seconds"]
-    os.environ["ORBIT_PRINT_LABELS"] = current["print_pet_labels"]
-    os.environ["ORBIT_WRITE_RFID"] = current["write_rfid_tags"]
+    # Subprocesses use an explicit snapshot. Never mutate credentials in the
+    # parent environment or implicitly route an old secret to a new URL.
     save_local_runtime_config(current)
 
     scale_changed = (
@@ -445,6 +454,9 @@ def update_runtime_config(payload: dict) -> tuple[dict, bool]:
 
 def base_env() -> dict:
     env = os.environ.copy()
+    for key in ("HOMEBOX_TOKEN", "HOMEBOX_PASSWORD", "HOMEBOX_USERNAME", "ORBIT_AI_API_KEY",
+                "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        env.pop(key, None)
     config = config_snapshot()
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUNBUFFERED", "1")
@@ -494,6 +506,15 @@ def base_env() -> dict:
     return env
 
 
+def stable_weight(status):
+    timestamp = status.get("updated_at")
+    if not (status.get("connected") and status.get("stable") and timestamp
+            and 0 <= now_ms() - timestamp <= 2000):
+        return None
+    value = status.get("weight_g")
+    return value if value is not None and math.isfinite(value) and value > 0 else None
+
+
 class ScaleMonitor:
     def __init__(self):
         self.lock = threading.Lock()
@@ -531,6 +552,7 @@ class ScaleMonitor:
                 {
                     "connected": False,
                     "port": config_snapshot().get("scale_port", "auto"),
+                    "weight_g": None,
                     "stable": False,
                     "raw": "",
                     "updated_at": now_ms(),
@@ -546,7 +568,10 @@ class ScaleMonitor:
 
     def snapshot(self):
         with self.lock:
-            return dict(self.state)
+            status = dict(self.state)
+            if not status["connected"] or now_ms() - (status["updated_at"] or 0) > 2000:
+                status.update(weight_g=None, stable=False)
+            return status
 
     def _set_state(self, **kwargs):
         with self.lock:
@@ -581,13 +606,15 @@ class ScaleMonitor:
                     connected=True,
                     port=self.reader.port,
                     weight_g=reading.weight_g,
-                    stable=bool(stable or reading.stable),
+                    stable=bool(reading.stable or (stable and not re.search(
+                        r"\bUS\b|\bU\b|不稳定", reading.raw, re.I))),
                     raw=reading.raw,
                     updated_at=now_ms(),
                     error=None,
                 )
             except Exception as exc:
-                self._set_state(connected=False, error=str(exc), updated_at=now_ms())
+                self.recent = []
+                self._set_state(connected=False, stable=False, weight_g=None, error=str(exc), updated_at=now_ms())
                 if self.reader:
                     try:
                         self.reader.close()
@@ -597,10 +624,59 @@ class ScaleMonitor:
                 time.sleep(2.0)
 
 
+class Conflict(ValueError):
+    """A request no longer refers to the active capture or pending revision."""
+
+
+def exclusive(method):
+    """Serialize mutations without blocking status polling or queueing stale clicks."""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if not self.operation_lock.acquire(blocking=False):
+            raise Conflict("工作台正忙，请刷新并核对当前物品")
+        try:
+            with self.lock:
+                if self.task and self.task.get("running"):
+                    raise Conflict("采集任务尚未结束")
+            return method(self, *args, **kwargs)
+        finally:
+            self.operation_lock.release()
+    return guarded
+
+
+_reader_lock = threading.Lock()
+_reader_owner = {}
+
+
+@contextmanager
+def reader_session(port, baud):
+    if not _reader_lock.acquire(blocking=False):
+        raise E710Error("本服务正在使用读头，请等当前操作结束")
+    try:
+        _reader_owner.update(pid=os.getpid(), port=port, started_at=now_ms())
+        with E710Reader(port=port, baudrate=baud) as reader:
+            yield reader
+    finally:
+        _reader_owner.clear()
+        _reader_lock.release()
+
+
+def local_artifact(name, suffix):
+    if not name or Path(name).name != name or not name.lower().endswith(suffix):
+        raise ValueError("采集文件名或类型无效")
+    path = (LOG_DIR / name).resolve()
+    if path.parent != LOG_DIR.resolve() or not path.is_file() or not path.stat().st_size:
+        raise ValueError(f"采集文件缺失或为空 {name}")
+    return path
+
+
 class TaskRunner:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.operation_lock = threading.RLock()
         self.task = None
+        self.capture = None
+        self._result = None
         self.process = None
         self.pending_item = None
 
@@ -621,63 +697,76 @@ class TaskRunner:
 
     def snapshot(self):
         with self.lock:
-            self._reap_stale_task_locked()
             if not self.task:
-                return {"running": False, "pending_item": self.pending_item}
+                return {"running": False, "pending_item": deepcopy(self.pending_item)}
             data = dict(self.task)
             data["logs"] = list(self.task.get("logs", []))[-220:]
             data["pending_item"] = self.pending_item
-            return data
+            return deepcopy(data)
 
-    def _reap_stale_task_locked(self):
-        if not self.task or not self.task.get("running"):
-            return
-        proc = self.process
-        elapsed_ms = now_ms() - int(self.task.get("started_at") or now_ms())
-        timeout_ms = int(self.task.get("timeout_seconds") or 0) * 1000
+    def _checkout(self, request):
+        with self.lock:
+            p = self.pending_item
+            if not p or not request or (
+                request.get("pending_id") != p["id"]
+                or request.get("operation_id") != p["operation_id"]
+                or request.get("revision") != p["revision"]
+                or str(request.get("committed_item_id")) != str((p.get("committed_item") or {}).get("id") or "")
+            ):
+                raise Conflict("待办已变化，请刷新并重新核对物品和编号")
+            return deepcopy(p)
 
-        if proc is None:
-            if elapsed_ms <= 3000:
-                return
-            self.task["running"] = False
-            self.task["returncode"] = -10
-            self.task["finished_at"] = now_ms()
-            self.task["error"] = "任务进程已退出但状态未收尾，已自动回收"
-            self.task.setdefault("logs", []).append("🧹 任务进程已不存在，GUI 已自动回收卡住状态。")
-            return
+    def _activate(self, pending):
+        # Re-importing a saved operation must invalidate old tabs, even after a restart.
+        pending["revision"] = uuid.uuid4().int >> 80
+        pending["operation_id"] = pending.get("operation_id") or "intake:" + str(
+            pending.get("capture_id") or pending["id"]
+        )
+        self.pending_item = pending
 
-        returncode = proc.poll()
-        if returncode is not None:
-            self.task["running"] = False
-            self.task["returncode"] = returncode
-            self.task["finished_at"] = now_ms()
-            self.task.setdefault("logs", []).append(f"🧹 任务进程已结束，GUI 已补记状态 code {returncode}。")
-            return
+    def _archive_previous(self):
+        if self.pending_item and not self.pending_item.get("committed_item"):
+            self._write_intake_record(self.pending_item, "previous_draft")
 
-        if timeout_ms and elapsed_ms > timeout_ms + 5000:
-            self.task["timed_out"] = True
-            self.task["running"] = False
-            self.task["returncode"] = -9
-            self.task["finished_at"] = now_ms()
-            self.task["error"] = f"任务超过 {self.task.get('timeout_seconds')}s 自动终止"
-            self.task.setdefault("logs", []).append(f"⏱️ 任务超过 {self.task.get('timeout_seconds')}s，状态接口已强制回收。")
-            self._terminate_process_tree(proc)
-            self.process = None
-
+    @exclusive
     def start(self, action: str, payload: dict, scale_status: dict):
         with self.lock:
-            self._reap_stale_task_locked()
-            if self.task and self.task.get("running"):
-                return False, "已有任务正在运行"
-
+            acquiring = action in {"capture", "scan", "identify_selection"}
+            capture_id = uuid.uuid4().hex if acquiring else None
+            payload = dict(payload)
+            payload["new_capture_id"] = capture_id
+            if action == "identify_selection":
+                if self.pending_item:
+                    current_draft = self._checkout(payload)
+                    if current_draft.get("committed_item") or current_draft.get("commit_operation"):
+                        raise Conflict("本件已进入建档流程，请续作或重新拍摄下一件")
+                c = self.capture
+                if not c or c["capture_id"] != payload.get("capture_id") or c["instance_id"] != HomeboxClient.instance_id_for(config_snapshot()["homebox_url"]):
+                    raise Conflict("采集已过期，请重新拍摄")
+                payload["mode"] = c["mode"]
+                if payload.get("reexpose", True) and c["weight_g"] is not None:
+                    current = stable_weight(scale_status)
+                    if current is None or abs(current - c["weight_g"]) > float(os.getenv("SCALE_STABLE_TOLERANCE_G", "0.35")):
+                        raise Conflict("秤值已变化或失效，请核对实物后重新拍照")
             command, label = self._build_command(action, payload, scale_status)
             if not command:
                 return False, "未知动作"
             timeout_seconds = self._timeout_for_action(action)
 
             request_selection = self._selection_from_payload(payload.get("bbox")) if action == "identify_selection" else None
+            if acquiring:
+                self._archive_previous()
+                self.pending_item = None
+                self.capture = None
+            self._result = None
             self.task = {
-                "id": str(uuid.uuid4())[:8],
+                "id": uuid.uuid4().hex,
+                "capture_id": capture_id,
+                "source_capture_id": payload.get("capture_id") if action == "identify_selection" else None,
+                "mode": payload.get("mode") or config_snapshot().get("mode") or "auto",
+                "instance_id": HomeboxClient.instance_id_for(config_snapshot()["homebox_url"]),
+                "weight_g": payload.get("frozen_weight"),
+                "weight_at": payload.get("weight_at"),
                 "action": action,
                 "label": label,
                 "timeout_seconds": timeout_seconds,
@@ -694,21 +783,20 @@ class TaskRunner:
                 "request_selection": request_selection,
                 "error": None,
             }
-            if action in {"scan", "identify_selection"}:
-                self.pending_item = None
 
             thread = threading.Thread(
                 target=self._run_process,
-                args=(command, timeout_seconds),
+                args=(command, timeout_seconds, base_env()),
                 name=f"task-{action}",
                 daemon=True,
             )
             thread.start()
             return True, self.task["id"]
 
-    def cancel(self):
+    def cancel(self, request):
         with self.lock:
-            self._reap_stale_task_locked()
+            if not self.task or self.task["id"] != request.get("task_id"):
+                raise Conflict("任务已变化")
             proc = self.process
             if self.task and not self.task.get("running"):
                 return True, "已回收卡住任务状态"
@@ -760,45 +848,33 @@ class TaskRunner:
             image_max_size,
         ]
 
-        if action == "capture":
-            return [python, main_py, "capture", *common], "主相机拍照"
-
-        if action == "scan":
-            weight = payload.get("weight_g")
-            if weight is None:
-                weight = scale_status.get("weight_g")
-            command = [python, main_py, "scan-once", *common]
-            command.append("--dry-run")
+        if action in {"capture", "scan", "identify_selection"}:
+            weight = stable_weight(scale_status)
+            payload["weight_at"] = scale_status.get("updated_at") if weight is not None else None
+            if action == "identify_selection":
+                source = self.capture
+                if not source or source["capture_id"] != payload.get("capture_id"):
+                    raise Conflict("采集已过期")
+                # Ignore client file names. Only the verified full-frame capture can be selected.
+                bbox = self._selection_from_payload(payload.get("bbox"))
+                if not bbox:
+                    raise ValueError("缺少有效选框")
+                weight = source["weight_g"]
+                payload["weight_at"] = source["weight_at"]
+                subcommand = "identify-selection-live" if payload.get("reexpose", True) else "identify-image"
+                common.extend(["--source-capture-id", source["capture_id"],
+                               "--image", str(local_artifact(source["latest_image"], ".jpg")),
+                               "--measurement-json", str(local_artifact(source["latest_result"], ".json")),
+                               "--bbox", ",".join(str(bbox[k]) for k in "xywh")])
+                if source.get("latest_aux_image"):
+                    common.extend(["--aux-image", str(local_artifact(source["latest_aux_image"], ".jpg"))])
+            else:
+                subcommand = "capture" if action == "capture" else "scan-once"
+            payload["frozen_weight"] = weight
+            common.extend(["--capture-id", payload["new_capture_id"], "--dry-run"])
             if weight is not None:
-                command.extend(["--weight-g", str(weight)])
-            return command, "识别物品"
-
-        if action == "identify_selection":
-            image_name = Path(str(payload.get("image_name") or "")).name
-            aux_name = Path(str(payload.get("aux_image_name") or "")).name
-            result_name = Path(str(payload.get("result_name") or "")).name
-            bbox = payload.get("bbox") or {}
-            reexpose = payload.get("reexpose", True)
-            if not image_name:
-                return None, None
-            image_path = LOG_DIR / image_name
-            if not image_path.exists():
-                return None, None
-
-            subcommand = "identify-selection-live" if reexpose else "identify-image"
-            command = [python, main_py, subcommand, *common, "--dry-run", "--image", str(image_path)]
-            if aux_name and (LOG_DIR / aux_name).exists():
-                command.extend(["--aux-image", str(LOG_DIR / aux_name)])
-            if result_name and (LOG_DIR / result_name).exists():
-                command.extend(["--measurement-json", str(LOG_DIR / result_name)])
-            if all(k in bbox for k in ("x", "y", "w", "h")):
-                command.extend(["--bbox", f"{bbox['x']},{bbox['y']},{bbox['w']},{bbox['h']}"])
-            weight = payload.get("weight_g")
-            if weight is None:
-                weight = scale_status.get("weight_g")
-            if weight is not None:
-                command.extend(["--weight-g", str(weight)])
-            return command, "识别物品"
+                common.extend(["--weight-g", str(weight), "--weight-at", str(payload["weight_at"])])
+            return [python, main_py, subcommand, *common], "主相机拍照" if action == "capture" else "识别物品"
 
         if action == "diagnose":
             return [python, main_py, "diagnose", "--dry-run", *common], "系统诊断"
@@ -823,19 +899,49 @@ class TaskRunner:
                 return
             self.task.setdefault("logs", []).append(line.rstrip())
             self.task["logs"] = self.task["logs"][-260:]
-            match = re.search(r"(?:capture|scan) image saved:\s*(.+?\.jpg)", line, re.I)
-            if match:
-                self.task["latest_image"] = Path(match.group(1).strip()).name
-            result_match = re.search(r"(?:scan|capture) result saved:\s*(.+?\.json)", line, re.I)
-            if result_match:
-                result_path = Path(result_match.group(1).strip())
-                self.task["latest_result"] = result_path.name
-                selection = self._selection_from_result(result_path)
-                if selection:
-                    self.task["latest_selection"] = selection
-            aux_match = re.search(r"(?:C270|辅助相机) 辅助视角已采集:\s*([^,\s]+\.jpg)", line, re.I)
-            if aux_match:
-                self.task["latest_aux_image"] = Path(aux_match.group(1).strip()).name
+            if line.startswith("ORBIT_RESULT "):
+                if self._result is not None:
+                    self._result = {}
+                    return
+                try:
+                    self._result = json.loads(line[len("ORBIT_RESULT "):])
+                except ValueError:
+                    self._result = {}
+
+    def _finish_capture(self):
+        result = self._result
+        task = self.task
+        if not isinstance(result, dict) or not result.get("ok") or result.get("capture_id") != task["capture_id"]:
+            raise ValueError("缺少有效的采集回执或采集 ID 不一致")
+        path = local_artifact(result.get("result_name"), ".json")
+        image = local_artifact(result.get("image_name"), ".jpg")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        measurement = data.get("measurement") or {}
+        if any(measurement.get(k) != task.get(k) for k in ("mode", "weight_g", "weight_at")):
+            raise ValueError("采集模式或称重快照不一致")
+        if data.get("source_capture_id") != task.get("source_capture_id"):
+            raise ValueError("采集来源已变化")
+        if data.get("instance_id") != task["instance_id"]:
+            raise ValueError("采集所属实例不一致")
+        if data.get("capture_id") != task["capture_id"] or not data.get("image"):
+            raise ValueError("采集结果与任务不匹配")
+        original = measurement.get("source_image") or data["image"]
+        aux = measurement.get("aux_image")
+        if Path(original).name != image.name or (Path(aux).name if aux else None) != result.get("aux_image_name"):
+            raise ValueError("采集图像和回执不匹配")
+        self._verify_capture_files(path, data)
+        if task["action"] != "capture":
+            if not isinstance(data.get("ai"), dict) or not data["ai"].get("name"):
+                raise ValueError("识别结果为空")
+            pending = self._pending_from_result_path(path)
+            pending["weight_at"] = task["weight_at"]
+            pending["instance_id"] = task["instance_id"]
+            self._activate(pending)
+        task.update(latest_image=image.name, latest_result=path.name,
+                    latest_aux_image=result.get("aux_image_name"),
+                    latest_selection=self._selection_from_result(path) or task["request_selection"])
+        self.capture = {k: task[k] for k in ("capture_id", "mode", "instance_id", "latest_image", "latest_result",
+                                              "latest_aux_image", "weight_g", "weight_at")}
 
     def _selection_from_payload(self, bbox):
         if not isinstance(bbox, dict):
@@ -847,10 +953,13 @@ class TaskRunner:
             h = float(bbox.get("h"))
         except (TypeError, ValueError):
             return None
-        x = max(0.0, min(0.99, x))
-        y = max(0.0, min(0.99, y))
-        w = max(0.01, min(1.0 - x, w))
-        h = max(0.01, min(1.0 - y, h))
+        if not all(math.isfinite(v) for v in (x, y, w, h)) or w <= 0 or h <= 0:
+            return None
+        x = max(0.0, min(1.0, x))
+        y = max(0.0, min(1.0, y))
+        w, h = min(1.0 - x, w), min(1.0 - y, h)
+        if w <= 0 or h <= 0:
+            return None
         return {"x": x, "y": y, "w": w, "h": h, "source": "manual"}
 
     def _selection_from_result(self, result_path: Path):
@@ -867,7 +976,7 @@ class TaskRunner:
             y = float(bbox.get("y") or 0)
             w = float(bbox.get("w") or 1)
             h = float(bbox.get("h") or 1)
-            if x <= 1 and y <= 1 and w <= 1 and h <= 1:
+            if bbox.get("units") != "pixels" and x <= 1 and y <= 1 and w <= 1 and h <= 1:
                 return {
                     "x": max(0.0, min(1.0, x)),
                     "y": max(0.0, min(1.0, y)),
@@ -880,8 +989,8 @@ class TaskRunner:
             return {
                 "x": max(0.0, min(1.0, x / image_w)),
                 "y": max(0.0, min(1.0, y / image_h)),
-                "w": max(0.01, min(1.0, w / image_w)),
-                "h": max(0.01, min(1.0, h / image_h)),
+                "w": max(1 / image_w, min(1.0, w / image_w)),
+                "h": max(1 / image_h, min(1.0, h / image_h)),
                 "source": bbox.get("source") or "auto",
             }
         except Exception as exc:
@@ -907,8 +1016,7 @@ class TaskRunner:
             except Exception:
                 pass
 
-    def _run_process(self, command, timeout_seconds):
-        env = base_env()
+    def _run_process(self, command, timeout_seconds, env):
         timed_out = False
         try:
             with subprocess.Popen(
@@ -924,6 +1032,7 @@ class TaskRunner:
             ) as proc:
                 with self.lock:
                     self.process = proc
+                    self.task["pid"] = proc.pid
 
                 lines = queue.Queue()
 
@@ -977,44 +1086,39 @@ class TaskRunner:
                         self._append_log(item)
 
             with self.lock:
-                if self.task:
-                    self.task["running"] = False
-                    self.task["timed_out"] = timed_out
-                    self.task["returncode"] = -9 if timed_out else returncode
-                    self.task["finished_at"] = now_ms()
-                    if timed_out:
-                        self.task["error"] = f"任务超过 {timeout_seconds}s 自动终止"
-                    if self.task.get("action") in {"scan", "identify_selection"} and returncode == 0 and not timed_out:
-                        pending = self._load_pending_from_task_unlocked()
-                        if pending:
-                            self.pending_item = pending
+                self.task["timed_out"] = timed_out
+                self.task["returncode"] = -9 if timed_out else returncode
+                if timed_out:
+                    self.task["error"] = f"任务超过 {timeout_seconds}s 自动终止"
+                elif returncode:
+                    receipt = self._result if isinstance(self._result, dict) else {}
+                    self.task["error"] = receipt.get("error") or f"任务失败，退出码 {returncode}"
+                elif self.task.get("capture_id"):
+                    self._finish_capture()
         except Exception as exc:
             with self.lock:
-                if self.task:
-                    self.task["running"] = False
-                    self.task["returncode"] = -1
-                    self.task["finished_at"] = now_ms()
-                    self.task["error"] = str(exc)
+                self.task.update(returncode=-1, error=str(exc))
         finally:
+            # Only the owner finishes the task, after stdout and the manifest have been checked.
             with self.lock:
+                self.task.update(running=False, finished_at=now_ms())
                 self.process = None
 
-    def _load_pending_from_task_unlocked(self):
-        if not self.task:
-            return None
-        result_name = self.task.get("latest_result")
-        if not result_name and self.task.get("latest_image"):
-            result_name = Path(self.task["latest_image"]).with_suffix(".json").name
-        if not result_name:
-            return None
+    @staticmethod
+    def _verify_capture_files(path, data):
+        if not data.get("capture_id") or path.name != f"orbit_scan_{data['capture_id']}.json":
+            raise ValueError("采集文件名与 ID 不一致")
+        measurement = data.get("measurement") or {}
+        original = measurement.get("source_image") or data.get("image")
+        aux = measurement.get("aux_image")
+        for file, key in ((original, "source_sha256"), (data["image"], "image_sha256"), (aux, "aux_sha256")):
+            if file:
+                actual = local_artifact(Path(file).name, ".jpg")
+                if (actual != Path(file).resolve() or cv2.imread(str(actual)) is None
+                        or hashlib.sha256(actual.read_bytes()).hexdigest() != data.get(key)):
+                    raise ValueError("采集图片无效")
 
-        result_path = (LOG_DIR / result_name).resolve()
-        if not str(result_path).startswith(str(LOG_DIR.resolve())) or not result_path.exists():
-            return None
-
-        return self._pending_from_result_path(result_path, latest_image=self.task.get("latest_image"))
-
-    def _pending_from_result_path(self, result_path: Path, latest_image: str | None = None):
+    def _pending_from_result_path(self, result_path: Path, verify=False):
         try:
             data = json.loads(result_path.read_text(encoding="utf-8"))
         except Exception as exc:
@@ -1022,17 +1126,26 @@ class TaskRunner:
                 self.task.setdefault("logs", []).append(f"pending result parse failed: {exc}")
             return None
 
-        image_path = Path(data.get("image") or "")
-        if not image_path.exists() and latest_image:
-            image_path = LOG_DIR / latest_image
+        if not data.get("image"):
+            return None
+        if verify:
+            if data.get("instance_id") != HomeboxClient.instance_id_for(config_snapshot()["homebox_url"]):
+                raise ValueError("请在原 Homebox 实例下导入采集清单")
+            self._verify_capture_files(result_path, data)
+        image_path = local_artifact(Path(data["image"]).name, ".jpg")
 
         ai = data.get("ai") or {}
         measurement = data.get("measurement") or {}
         source_image_path = Path(measurement.get("source_image") or "")
-        if not source_image_path.exists():
+        if not source_image_path.is_file():
             source_image_path = image_path
         return {
             "id": result_path.stem,
+            "capture_id": data.get("capture_id"),
+            "instance_id": data.get("instance_id") or HomeboxClient.instance_id_for(config_snapshot()["homebox_url"]),
+            "image_sha256": data.get("image_sha256"),
+            "raw_measurement": deepcopy(measurement),
+            "suggestion": deepcopy(ai),
             "result_name": result_path.name,
             "result_path": str(result_path),
             "image_name": image_path.name if image_path else None,
@@ -1048,344 +1161,243 @@ class TaskRunner:
                 "category": ai.get("category") or "",
                 "manufacturer": ai.get("manufacturer") or "",
                 "model": ai.get("model") or "",
-                "asset_code": canonical_asset_code(ai.get("assetId") or ai.get("asset_id") or ai.get("code")),
+                "asset_code": "",
                 "quantity": ai.get("quantity") or 1,
                 "tags": ", ".join([str(t) for t in (ai.get("tags") or [])]),
                 "suggested_location": ai.get("suggested_location") or "",
                 "description": ai.get("description") or "",
                 "reasoning": ai.get("reasoning") or "",
                 "size": ai.get("size") or "",
-                "width_mm": measurement.get("width_mm"),
-                "height_mm": measurement.get("height_mm"),
+                "width_mm": measurement.get("width_mm") if measurement.get("measurement_reliable") is not False else None,
+                "height_mm": measurement.get("height_mm") if measurement.get("measurement_reliable") is not False else None,
                 "weight_g": measurement.get("weight_g"),
             },
             "created_at": now_ms(),
         }
 
-    def load_pending_from_result(self, result_name: str):
-        name = Path(str(result_name or "")).name
-        if not name:
-            return False, "缺少结果文件名"
-        result_path = (LOG_DIR / name).resolve()
-        if not str(result_path).startswith(str(LOG_DIR.resolve())) or not result_path.exists():
-            return False, "结果文件不存在"
-        pending = self._pending_from_result_path(result_path)
-        if not pending:
-            return False, "结果文件无法载入"
-        with self.lock:
-            self.pending_item = pending
+    @exclusive
+    def load_pending_from_result(self, result_name):
+        result_path = local_artifact(result_name, ".json")
+        pending = self._pending_from_result_path(result_path, verify=True)
+        if not pending or not pending["ai"].get("name"):
+            raise ValueError("缺少识别结果")
+        self._replace_pending(pending, "载入识别结果")
         return True, f"已载入待确认物品 {pending['id']}"
 
-    def discard_pending(self):
+    @exclusive
+    def discard_pending(self, request):
+        self._checkout(request)
         with self.lock:
-            self.pending_item = None
+            self.pending_item = self.task = self.capture = None
         return True, "已清除待确认物品"
 
-    def commit_pending(self, edited: dict):
-        with self.lock:
-            pending = json.loads(json.dumps(self.pending_item, ensure_ascii=False)) if self.pending_item else None
-        if not pending:
-            return False, "没有待确认物品", None
-
-        ai = pending.get("ai") or {}
-        editable = pending.get("editable") or {}
-        fields = {**editable, **(edited or {})}
-        asset_code_input = str(
-            fields.get("asset_code")
-            or fields.get("assetId")
-            or fields.get("asset_id")
-            or ""
-        ).strip()
-        asset_code = canonical_asset_code(asset_code_input)
-        if asset_code_input and not asset_code:
-            return False, "资产编号需为 10 位数字，例如 2607060001；可粘贴 ORB-2607060001，保存时会自动去掉 ORB-。", None
-        tags = fields.get("tags") or []
-        if isinstance(tags, str):
-            tags = [tag.strip() for tag in re.split(r"[,，、/;；\n]+", tags) if tag.strip()]
-        tags = list(dict.fromkeys([str(tag).strip() for tag in tags if str(tag).strip()]))
-
-        ai.update(
-            {
-                "name": str(fields.get("name") or "未命名物品").strip(),
-                "category": str(fields.get("category") or "").strip(),
-                "manufacturer": str(fields.get("manufacturer") or "").strip() or None,
-                "model": str(fields.get("model") or "").strip() or None,
-                "quantity": int(fields.get("quantity") or 1),
-                "tags": tags,
-                "suggested_location": str(fields.get("suggested_location") or "").strip() or None,
-                "description": str(fields.get("description") or "").strip(),
-                "reasoning": str(fields.get("reasoning") or "").strip(),
-                "size": str(fields.get("size") or "").strip() or None,
-            }
-        )
-        if asset_code:
-            ai["assetId"] = asset_code
-            fields["asset_code"] = asset_code
-
-        measurement = pending.get("measurement") or {}
-        for key in ("width_mm", "height_mm", "weight_g"):
-            if fields.get(key) not in (None, ""):
-                try:
-                    measurement[key] = float(fields[key])
-                except Exception:
-                    pass
-
-        image = None
-        image_path = Path(pending.get("image_path") or "")
-        if image_path.is_file():
-            image = cv2.imread(str(image_path))
-
+    def _publish(self, pending, reason):
+        """Save this exact snapshot, never whichever item was last polled."""
+        pending["revision"] += 1
         try:
-            client = runtime_homebox_client()
-            if not client.authenticated:
-                return False, "缺少 Homebox 登录信息：请设置 HOMEBOX_TOKEN 或 HOMEBOX_USERNAME/HOMEBOX_PASSWORD", None
-            location_name = str(ai.get("suggested_location") or "").strip()
-            allow_create_location = bool(fields.get("create_missing_location"))
-            try:
-                location_id = client.resolve_location_id_exact(location_name)
-            except HomeboxError as exc:
-                location_id = None
-                with self.lock:
-                    if self.task:
-                        self.task.setdefault("logs", []).append(f"Homebox location exact match skipped: {exc}")
-            if location_name and not location_id:
-                if not allow_create_location:
-                    return False, f"Homebox 位置不存在: {location_name}。请选择已有位置，或确认创建新位置后再入库。", {
-                        "missing_location": location_name,
-                    }
-                location = client.create_location(location_name, description="Created by O.R.B.I.T.")
-                location_id = location.get("id") if isinstance(location, dict) else None
-                if not location_id:
-                    return False, f"Homebox 新位置创建失败: {location_name}", None
-                with self.lock:
-                    if self.task:
-                        self.task.setdefault("logs", []).append(f"Homebox location created: {location_name} ({location_id})")
-            item = client.create_item(
-                ai,
-                image_cv2=image,
-                weight_g=measurement.get("weight_g"),
-                dimensions=measurement,
-                location_id=location_id,
-                dry_run=False,
-            )
+            record, path = self._write_intake_record(pending, reason)
+            pending["intake_record"] = {"path": str(path), "name": path.name,
+                                        "record_id": record["record_id"], "reason": reason}
+            message = f"记录已保存 {path.name}"
+        except OSError as exc:
+            message = f"本地记录保存失败，请手动保存。{exc}"
+        with self.lock:
+            self.pending_item = deepcopy(pending)
+        return message
+
+    @exclusive
+    def commit_pending(self, edited):
+        pending = self._checkout(edited)
+        if pending.get("committed_item"):
+            raise Conflict("此物品已入库")
+        client = runtime_homebox_client()
+        if not client.authenticated:
+            raise ValueError("请先登录 Homebox")
+        if pending.get("instance_id") and pending["instance_id"] != client.instance_id:
+            raise Conflict("Homebox 实例已变更，请核对原工作站配置")
+        image = None
+        if (pending.get("image_sha256") or pending.get("missing_image")) and not pending.get("image_name"):
+            raise Conflict("缺少原始图像，请在原工作站续作")
+        if pending.get("image_name"):
+            path = local_artifact(pending["image_name"], ".jpg")
+            if pending.get("image_sha256") and hashlib.sha256(path.read_bytes()).hexdigest() != pending["image_sha256"]:
+                raise Conflict("采集图像已被替换，请核对原始文件")
+            image = cv2.imread(str(path))
+            if image is None:
+                raise ValueError("原始物品图无法读取")
+        operation = pending["operation_id"]
+        pending["instance_id"] = client.instance_id
+        try:
+            if pending.get("commit_operation"):
+                item = client.resume_item(operation, image_cv2=image)
+            else:
+                fields = apply_edits(pending, edited)
+                ai = pending["ai"]
+                measurement = pending["measurement"]
+                location = ai["suggested_location"]
+                location_id = fields.get("location_id") or None
+                instance = fields.get("instance_id")
+                if location_id and not instance:
+                    raise ValueError("缺少库位所属实例，请重新选择")
+                if instance and instance != client.instance_id:
+                    raise Conflict("库位属于其他实例，请重新选择")
+                location_id = client.resolve_location_id_exact(location, location_id=location_id, instance_id=instance)
+                if location and not location_id:
+                    if edited.get("create_missing_location") is not True:
+                        return False, "未找到该库位，请选择已有位置或确认新建", {"missing_location": location}
+                    location_id = client.create_location(location, description="Created by O.R.B.I.T.").get("id")
+                    if not location_id:
+                        raise ValueError("未能确认新建库位")
+                fields.update(location_id=location_id, instance_id=client.instance_id)
+                if location_id:
+                    row = next((r for r in client.get_locations() if str(r["id"]) == str(location_id)), None)
+                    if row:
+                        ai["suggested_location"] = fields["suggested_location"] = row.get("path") or row["name"]
+                item = client.create_item(
+                    ai, image_cv2=image, weight_g=measurement.get("weight_g"),
+                    dimensions=measurement, location_id=location_id, dry_run=False,
+                    operation_id=operation, asset_code=fields["asset_code"] or None,
+                    confirmed_new_tags=fields.get("confirmed_new_tags", []), instance_id=client.instance_id,
+                )
         except HomeboxError as exc:
-            return False, f"Homebox 入库失败: {exc}", None
-        except Exception as exc:
-            return False, f"入库失败: {exc}", None
+            status = getattr(exc, "operation", None)
+            if status:
+                pending["commit_operation"] = status
+                pending["editable"]["asset_code"] = status.get("asset_code")
+                self._publish(pending, "homebox_incomplete")
+            return False, f"Homebox 入库未完成，{exc}", status
+        if not isinstance(item, dict) or not item.get("id"):
+            raise ValueError("没有收到物品 ID，请核对 Homebox 回执")
+        pending.pop("commit_operation", None)
+        pending["editable"]["asset_code"] = rfid_epc_code(item)
+        pending.update(committed_item=item, committed_at=now_ms())
+        message = self._publish(pending, "homebox_commit")
+        return True, f"入库完成，{message}", item
 
-        stored_item = item if isinstance(item, dict) else {"id": str(item), "name": ai.get("name")}
-        stored_code = canonical_asset_code(stored_item.get("assetId") or stored_item.get("asset_id") or asset_code)
-        if stored_code:
-            stored_item["assetId"] = stored_code
-            stored_item["asset_id"] = stored_code
-            ai["assetId"] = stored_code
-            fields["asset_code"] = stored_code
-        with self.lock:
-            if self.pending_item and self.pending_item.get("id") == pending.get("id"):
-                self.pending_item["ai"] = ai
-                self.pending_item["measurement"] = measurement
-                self.pending_item["editable"] = fields
-                self.pending_item["committed_item"] = stored_item
-                self.pending_item["committed_at"] = now_ms()
-            if self.task:
-                self.task.setdefault("logs", []).append(f"Homebox item committed: {stored_item.get('id')}")
-        record_ok, record_message, _record_meta = self.save_intake_record_for_pending("homebox_commit")
-        return True, f"入库完成，可继续写标签；{record_message}", stored_item
-
-    def _ensure_item_asset_id(
-        self,
-        item: dict,
-        *,
-        asset_code: str | None = None,
-        sync_homebox: bool = False,
-        pending_id: str | None = None,
-    ) -> dict:
-        item = dict(item or {})
-        code = canonical_asset_code(asset_code) if asset_code else ""
-        if not code:
-            code = rfid_epc_code(item)
-        current = str(item.get("assetId") or item.get("asset_id") or "").strip()
-        if canonical_asset_code(current) == code:
-            return item
-
-        item["assetId"] = code
-        item["asset_id"] = code
-
-        if sync_homebox:
-            item_id = str(item.get("id") or "").strip()
-            if item_id and item_id != "dry-run":
-                try:
-                    client = runtime_homebox_client(timeout=12)
-                    if client.authenticated:
-                        updated = client.set_item_asset_id(item_id, code)
-                        if isinstance(updated, dict):
-                            updated.setdefault("assetId", code)
-                            updated.setdefault("asset_id", code)
-                            item.update(updated)
-                except Exception as exc:
-                    with self.lock:
-                        if self.task:
-                            self.task.setdefault("logs", []).append(f"Homebox asset ID sync failed: {exc}")
-
-        if pending_id:
-            with self.lock:
-                if self.pending_item and self.pending_item.get("id") == pending_id:
-                    self.pending_item["committed_item"] = item
-        return item
-
-    def write_labels_for_pending(self, options: dict | None = None):
-        with self.lock:
-            pending = json.loads(json.dumps(self.pending_item, ensure_ascii=False)) if self.pending_item else None
-        if not pending:
-            return False, "没有待处理物品", None
-        item = pending.get("committed_item")
-        if not item:
-            return False, "请先入库，再写标签", None
-
-        ai = pending.get("ai") or {}
-        measurement = pending.get("measurement") or {}
+    @exclusive
+    def write_labels_for_pending(self, options):
+        pending = self._checkout(options)
+        item = pending.get("committed_item") or {}
+        code = rfid_epc_code(item)
+        if not item.get("id") or not code or code != options.get("asset_code") or code != pending["editable"].get("asset_code"):
+            raise Conflict("正式资产码缺失或已变化，先在 Homebox 核对")
         config = config_snapshot()
-        item = self._ensure_item_asset_id(
-            item,
-            asset_code=(pending.get("editable") or {}).get("asset_code"),
-            sync_homebox=True,
-            pending_id=pending.get("id"),
-        )
-        label_result = None
-        rfid_result = None
+        pet = config_bool(options.get("print_pet_labels"), "0") == "1"
+        rfid = config_bool(options.get("write_rfid_tags"), "0") == "1"
+        if not (pet or rfid):
+            raise ValueError("请至少选择一项")
+        if rfid:
+            old = normalize_epc_hex(options.get("rfid_target_epc"))
+            if normalize_epc_hex(options.get("rfid_new_epc")) != rfid_epc_hex(item):
+                raise Conflict("拟写入 EPC 已变更")
+            port = options.get("rfid_port")
+            configured = str(config.get("rfid_port") or "").strip()
+            if not port or (configured.lower() not in ("", "auto", "--") and configured.upper() != port.upper()):
+                raise Conflict("读头串口已变化，请重新盘点")
+        client = runtime_homebox_client(timeout=12)
+        if pending.get("instance_id") != client.instance_id:
+            raise Conflict("请先在原 Homebox 实例核实物品")
+        # Labels must never repair an ID implicitly or trust a historical/local-only ID.
+        remote = client.verify_asset_binding(item["id"], code)
+        if rfid_epc_code(remote) != code or str(remote.get("id")) != str(item["id"]):
+            raise Conflict("远端资产绑定不一致")
+        if rfid:
+            old_code = canonical_asset_code(bytes.fromhex(old).decode("ascii", errors="replace"))
+            if old_code and old_code != code:
+                state, _ = client.inventory_index().require_complete().lookup(old_code)
+                if state != "unregistered":
+                    raise Conflict("原标签仍绑定其他资产，已停止覆盖")
+        pending.pop("labeled_at", None)
+        pending.pop("jobs_completed_at", None)
+        if pet:
+            pending.pop("label_result", None)
         errors = []
-        options = options or {}
-        pet_enabled = config_bool(options.get("print_pet_labels"), config.get("print_pet_labels", "1")) == "1"
-        rfid_enabled = config_bool(options.get("write_rfid_tags"), config.get("write_rfid_tags", "1")) == "1"
-        rfid_target_epc = str(options.get("rfid_target_epc") or "").strip()
-        if not pet_enabled and not rfid_enabled:
-            return False, "请至少选择 PET 标签或 RFID 标签", None
-        if rfid_enabled and not rfid_target_epc:
-            return False, "缺少 RFID 目标标签，请先盘点并确认要写入的标签", None
+        result = {"label": None, "rfid": None}
+        progress = pending.setdefault("label_steps", {})
+        if progress.get("asset_code") != code:
+            progress.clear()
+            progress["asset_code"] = code
 
-        if pet_enabled:
+        def save_print(receipt):
+            pending["label_result"] = receipt
+            for step in ("human", "code"):
+                if receipt.get(step + "_queued"):
+                    progress[step] = {"status": "queued", "at": now_ms()}
+            self._write_intake_record(pending, "print_progress")
+
+        if pet:
             try:
-                label_result = print_item_label_set(
-                    item,
-                    ai=ai,
-                    measurement=measurement,
-                    homebox_url=config.get("homebox_url", DEFAULT_HOMEBOX_URL),
+                label = print_item_label_set(
+                    remote, ai=pending.get("ai"), measurement=pending.get("measurement"),
+                    homebox_url=config["homebox_url"],
                     printer_name=os.getenv("ORBIT_LABEL_PRINTER", "TSC TTP-244 Pro"),
                     dry_run=os.getenv("ORBIT_PRINT_LABELS_DRY_RUN", "0") != "0",
+                    print_human=options.get("print_human", True),
+                    print_code=options.get("print_code", True), on_progress=save_print,
                 )
             except Exception as exc:
-                label_result = {"printed": False, "error": str(exc)}
-                errors.append(f"PET 标签失败: {exc}")
+                label = {**(pending.get("label_result") or {}), "printed": False, "error": str(exc)}
+            result["label"] = pending["label_result"] = label
+            if not label.get("printed"):
+                errors.append(label.get("error") or "仅模拟打印，未提交队列")
 
-        if rfid_enabled:
-            payload = rfid_payload(item, config.get("homebox_url", DEFAULT_HOMEBOX_URL))
+        if rfid:
             try:
-                port = config.get("rfid_port") or os.getenv("RFID_PORT", "COM3")
-                baud = int(os.getenv("RFID_BAUD", "115200"))
-                with E710Reader(port=port, baudrate=baud) as reader:
-                    rfid_result = reader.write_epc_hex(
-                        payload["epc_hex_candidate"],
-                        require_single=False,
-                        expected_current_epc=rfid_target_epc,
-                    )
-                rfid_result["payload"] = payload
-                rfid_result["selected_epc"] = rfid_target_epc
+                with reader_session(port, int(os.getenv("RFID_BAUD", "115200"))) as reader:
+                    readback = reader.write_epc_hex(rfid_epc_hex(item), require_single=True, expected_current_epc=old)
             except Exception as exc:
-                rfid_result = {"written": False, "payload": payload, "error": str(exc)}
-                errors.append(f"RFID 写入失败: {exc}")
-
-        if not label_result and not rfid_result:
-            return False, "PET 标签和 RFID 写入都未启用", None
-
-        result = {"label": label_result, "rfid": rfid_result}
-        with self.lock:
-            if self.pending_item and self.pending_item.get("id") == pending.get("id"):
-                self.pending_item["label_result"] = label_result
-                self.pending_item["rfid_result"] = rfid_result
-                self.pending_item["labeled_at"] = now_ms()
-            if self.task:
-                self.task.setdefault("logs", []).append(f"label/write result: {json.dumps(result, ensure_ascii=False)}")
-
+                readback = {"written": False, "verified": False, "error": str(exc)}
+            readback.update(selected_epc=old, payload=rfid_payload(remote, config["homebox_url"]))
+            result["rfid"] = pending["rfid_result"] = readback
+            progress["rfid"] = {"at": now_ms(), "written": readback.get("written"), "verified": readback.get("verified")}
+            if not readback.get("verified"):
+                errors.append(readback.get("error") or "EPC 待复核")
         if not errors:
-            record_ok, record_message, _record_meta = self.save_intake_record_for_pending("label_write")
-            return True, f"写标签完成；{record_message}", result
+            pending["jobs_completed_at"] = now_ms()
+        message = self._publish(pending, "label_partial" if errors else "label_write")
+        status = "；".join(errors) or "所选操作已完成，打印请核对实物"
+        return not errors, f"{status}。{message}", result
 
-        if errors:
-            return False, "；".join(errors), result
-        return True, "写标签完成", result
-
-    def label_preview_for_pending(self):
+    @exclusive
+    def label_preview_for_pending(self, request):
+        pending = self._checkout(request)
+        item = pending.get("committed_item") or {}
+        if not item or not rfid_epc_code(item):
+            raise ValueError("请先确认正式编号")
+        preview = print_item_label_set(
+            item, ai=pending.get("ai"), measurement=pending.get("measurement"),
+            homebox_url=config_snapshot()["homebox_url"], dry_run=True,
+        )
+        for key in ("human_preview", "code_preview"):
+            preview[key + "_name"] = Path(preview[key]).name
         with self.lock:
-            pending = json.loads(json.dumps(self.pending_item, ensure_ascii=False)) if self.pending_item else None
-        if not pending:
-            return False, "没有待预览物品", None
-        item = pending.get("committed_item")
-        if not item:
-            return False, "请先入库，再预览标签", None
-
-        ai = pending.get("ai") or {}
-        measurement = pending.get("measurement") or {}
-        config = config_snapshot()
-        item = self._ensure_item_asset_id(item, asset_code=(pending.get("editable") or {}).get("asset_code"), sync_homebox=False)
-        try:
-            preview = print_item_label_set(
-                item,
-                ai=ai,
-                measurement=measurement,
-                homebox_url=config.get("homebox_url", DEFAULT_HOMEBOX_URL),
-                printer_name=os.getenv("ORBIT_LABEL_PRINTER", "TSC TTP-244 Pro"),
-                dry_run=True,
-            )
-            for key in ("human_preview", "code_preview"):
-                if preview.get(key):
-                    preview[f"{key}_name"] = Path(preview[key]).name
-        except Exception as exc:
-            return False, f"标签预览失败: {exc}", None
-
-        with self.lock:
-            if self.pending_item and self.pending_item.get("id") == pending.get("id"):
-                self.pending_item["label_preview"] = preview
+            self.pending_item["label_preview"] = preview
         return True, "标签预览已生成", preview
-
 
     def rfid_payload_for_pending(self):
         with self.lock:
-            pending = json.loads(json.dumps(self.pending_item, ensure_ascii=False)) if self.pending_item else None
-        if not pending or not pending.get("committed_item"):
-            return None
-        config = config_snapshot()
-        item = self._ensure_item_asset_id(
-            pending["committed_item"],
-            asset_code=(pending.get("editable") or {}).get("asset_code"),
-            sync_homebox=False,
-        )
-        return rfid_payload(item, config.get("homebox_url", DEFAULT_HOMEBOX_URL))
+            item = (self.pending_item or {}).get("committed_item")
+            if item and rfid_epc_code(item):
+                return rfid_payload(item, config_snapshot()["homebox_url"])
 
-    def save_intake_record_for_pending(self, reason: str = "manual"):
+    @exclusive
+    def save_intake_record_for_pending(self, request):
+        pending = self._checkout(request)
+        if request.get("editable") is not None:
+            if pending.get("committed_item") or pending.get("commit_operation"):
+                raise Conflict("已开始建档，不可直接编辑")
+            apply_edits(pending, request["editable"])
+            pending["revision"] += 1
+        reason = request.get("reason") or "manual"
+        record, path = self._write_intake_record(pending, reason)
+        meta = {"path": str(path), "name": path.name, "record_id": record["record_id"],
+                "schema_version": record["schema_version"], "saved_at": record["created_at"], "reason": reason}
+        pending["intake_record"] = meta
         with self.lock:
-            pending = json.loads(json.dumps(self.pending_item, ensure_ascii=False)) if self.pending_item else None
-        if not pending:
-            return False, "没有可保存的入库状态", None
-        try:
-            record, path = self._write_intake_record(pending, reason=reason)
-        except Exception as exc:
-            return False, f"入库记录保存失败: {exc}", None
+            self.pending_item = pending
+        return True, f"入库记录已保存 {path.name}", meta
 
-        meta = {
-            "path": str(path),
-            "name": path.name,
-            "record_id": record.get("record_id"),
-            "schema_version": record.get("schema_version"),
-            "saved_at": record.get("created_at"),
-            "reason": reason,
-        }
-        with self.lock:
-            if self.pending_item and self.pending_item.get("id") == pending.get("id"):
-                self.pending_item["intake_record"] = meta
-            if self.task:
-                self.task.setdefault("logs", []).append(f"intake record saved: {path}")
-        return True, f"入库记录已保存: {path.name}", meta
-
+    @exclusive
     def import_intake_record(self, record: dict):
         if not isinstance(record, dict):
             return False, "导入失败：文件不是 JSON 对象", None
@@ -1405,22 +1417,41 @@ class TaskRunner:
             return False, "导入失败：记录中没有 pending_item", None
 
         pending = self._normalize_imported_pending(pending, record)
+        self._replace_pending(pending, "导入入库记录")
+        return True, f"已导入入库记录 {pending['id']}", pending
+
+    def _replace_pending(self, pending, label):
+        if not pending.get("committed_item"):
+            # A CLI operation or a crash can leave a journal entry but no GUI receipt.
+            operation_id = pending.get("operation_id") or "intake:" + str(pending.get("capture_id") or pending["id"])
+            local = HomeboxClient(config_snapshot()["homebox_url"])
+            image = None
+            if pending.get("image_name"):
+                path = local_artifact(pending["image_name"], ".jpg")
+                image = cv2.imread(str(path))
+                if image is None:
+                    raise ValueError("入库图像无效")
+            frozen = local.operation_draft(operation_id, image_cv2=image)
+            if frozen:
+                pending.update(ai=frozen["ai"], measurement=frozen["measurement"], commit_operation=frozen["operation"])
+                pending["editable"].update(frozen["ai"], **frozen["measurement"], asset_code=frozen["asset_code"],
+                                           instance_id=local.instance_id, location_id=frozen["location_id"])
+                pending["editable"]["tags"] = ", ".join(frozen["ai"].get("tags") or [])
         with self.lock:
-            self._reap_stale_task_locked()
-            if self.task and self.task.get("running"):
-                return False, "当前还有任务运行中，不能导入记录", None
-            self.pending_item = pending
+            self._archive_previous()
+            self.capture = None
+            self._activate(pending)
             self.task = {
-                "id": str(uuid.uuid4())[:8],
+                "id": uuid.uuid4().hex,
                 "action": "import_record",
-                "label": "导入入库记录",
+                "label": label,
                 "timeout_seconds": 0,
                 "timed_out": False,
                 "running": False,
                 "returncode": 0,
                 "started_at": now_ms(),
                 "finished_at": now_ms(),
-                "logs": [f"imported intake record: {record.get('record_id') or pending.get('id')}"],
+                "logs": [label],
                 "latest_image": pending.get("source_image_name") or pending.get("image_name"),
                 "latest_aux_image": pending.get("aux_image_name"),
                 "latest_result": pending.get("result_name"),
@@ -1428,7 +1459,6 @@ class TaskRunner:
                 "request_selection": None,
                 "error": None,
             }
-        return True, f"已导入入库记录: {pending.get('editable', {}).get('name') or pending.get('id')}", pending
 
     def _write_intake_record(self, pending: dict, reason: str):
         INTAKE_RECORD_DIR.mkdir(parents=True, exist_ok=True)
@@ -1437,8 +1467,10 @@ class TaskRunner:
         stamp = time.strftime("%Y%m%d_%H%M%S")
         name = self._safe_filename(summary.get("name") or "item")[:40]
         key = self._safe_filename(summary.get("code") or summary.get("item_id") or record["record_id"])[:48]
-        path = INTAKE_RECORD_DIR / f"{stamp}_{name}_{key}.orbit-intake.json"
-        path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        path = INTAKE_RECORD_DIR / f"{stamp}_{name}_{key}_{record['record_id'][:12]}.orbit-intake.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
         return record, path
 
     def _build_intake_record(self, pending: dict, reason: str):
@@ -1537,6 +1569,8 @@ class TaskRunner:
     def _normalize_imported_pending(self, pending: dict, record: dict):
         pending = json.loads(json.dumps(pending, ensure_ascii=False))
         pending.setdefault("id", (record.get("summary") or {}).get("item_id") or record.get("record_id") or str(uuid.uuid4())[:8])
+        if pending.get("capture_id") and pending.get("operation_id") not in (None, "intake:" + str(pending["capture_id"])):
+            raise ValueError("记录中的采集 ID 与入库操作号不一致")
         ai = pending.setdefault("ai", {})
         measurement = pending.setdefault("measurement", {})
         editable = pending.get("editable")
@@ -1560,24 +1594,15 @@ class TaskRunner:
             pending["editable"] = editable
         item = pending.get("committed_item") if isinstance(pending.get("committed_item"), dict) else {}
         summary = record.get("summary") if isinstance(record.get("summary"), dict) else {}
-        asset_code = canonical_asset_code(
-            editable.get("asset_code")
-            or editable.get("assetId")
-            or editable.get("asset_id")
-            or summary.get("code")
-            or summary.get("rfid_epc")
-            or item.get("assetId")
-            or item.get("asset_id")
-            or ai.get("assetId")
-            or ai.get("asset_id")
-            or ai.get("code")
-        )
-        if asset_code:
-            editable["asset_code"] = asset_code
-            ai["assetId"] = asset_code
-            if item:
-                item["assetId"] = asset_code
-                item["asset_id"] = asset_code
+        if item:
+            editable["asset_code"] = rfid_epc_code(item)
+        elif not pending.get("capture_id") and not pending.get("operation_id"):
+            # Old drafts can contain a model-generated ID or a truncated value.
+            editable["asset_code"] = ""
+        if not pending.get("instance_id") and summary.get("homebox_url"):
+            pending["instance_id"] = HomeboxClient.instance_id_for(summary["homebox_url"])
+        if measurement.get("measurement_reliable") is False and not measurement.get("dimensions_confirmed"):
+            editable.update(width_mm=None, height_mm=None)
         pending["imported_record"] = {
             "schema": record.get("schema") or INTAKE_RECORD_SCHEMA,
             "schema_version": record.get("schema_version") or 0,
@@ -1595,37 +1620,19 @@ class TaskRunner:
             if not path_value:
                 meta = artifacts.get(pending_key) or {}
                 path_value = meta.get("path")
-            restored = self._restore_path_for_gui(path_value)
-            if restored:
-                pending[pending_key] = restored["path"]
-                if pending_key == "source_image_path":
-                    pending["source_image_name"] = restored["name"]
-                elif pending_key == "image_path":
-                    pending["image_name"] = restored["name"]
-                elif pending_key == "aux_image_path":
-                    pending["aux_image_name"] = restored["name"]
-                elif pending_key == "result_path":
-                    pending["result_name"] = restored["name"]
-
-    @staticmethod
-    def _restore_path_for_gui(path_value):
-        if not path_value:
-            return None
-        path = Path(str(path_value))
-        if not path.is_file():
-            return None
-        try:
-            if path.resolve().parent == LOG_DIR.resolve():
-                return {"path": str(path.resolve()), "name": path.name}
-        except Exception:
-            pass
-        try:
-            LOG_DIR.mkdir(exist_ok=True)
-            target = LOG_DIR / f"restored_{int(time.time())}_{path.name}"
-            shutil.copy2(path, target)
-            return {"path": str(target), "name": target.name}
-        except Exception:
-            return None
+            name_key = pending_key.replace("_path", "_name")
+            name = Path(str(path_value or pending.get(name_key) or "")).name
+            if name:
+                # A record only references a local capture. Never copy arbitrary paths into served logs.
+                try:
+                    path = local_artifact(name, ".json" if pending_key == "result_path" else ".jpg")
+                except ValueError:
+                    pending[pending_key] = pending[name_key] = None
+                    if pending_key == "image_path":
+                        pending["missing_image"] = True
+                else:
+                    pending[pending_key] = str(path)
+                    pending[name_key] = path.name
 
     def _selection_from_pending(self, pending: dict):
         bbox = (pending.get("measurement") or {}).get("selection_bbox")
@@ -1901,7 +1908,7 @@ class OrbitHTTPServer(ThreadingHTTPServer):
 
 
 class OrbitHandler(SimpleHTTPRequestHandler):
-    server_version = "OrbitWeb/0.1"
+    server_version = "OrbitWeb/0.2"
 
     def log_message(self, fmt, *args):
         sys.stdout.write("%s - %s\n" % (self.address_string(), fmt % args))
@@ -1924,12 +1931,33 @@ class OrbitHandler(SimpleHTTPRequestHandler):
         return self._serve_static(path)
 
     def do_POST(self):
+        try:
+            path = urlparse(self.path).path
+            if path in {"/api/action", "/api/config", "/api/commit", "/api/write_labels",
+                        "/api/label_preview", "/api/save_intake_record", "/api/import_intake_record",
+                        "/api/discard_pending", "/api/load_pending"}:
+                if not task_runner.operation_lock.acquire(blocking=False):
+                    raise Conflict("工作台正忙，请稍后核对当前物品")
+                try:
+                    return self._dispatch_post()
+                finally:
+                    task_runner.operation_lock.release()
+            return self._dispatch_post()
+        except (ValueError, TypeError, KeyError, HomeboxError, E710Error, OSError) as exc:
+            return self._json({"ok": False, "message": str(exc), "task": task_runner.snapshot()}, 409)
+
+    def _dispatch_post(self):
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != self.headers.get("Host"):
+            return self._json({"ok": False, "message": "仅允许工作台同源操作"}, 403)
         parsed = urlparse(self.path)
         payload = self._read_json()
         if parsed.path == "/api/action":
-            config, scale_changed = update_runtime_config(payload)
-            if scale_changed:
-                scale_monitor.reconfigure()
+            config = config_snapshot()
+            # Carry one configuration snapshot through command construction and process start.
+            for key in ("homebox_url", "ai_api_base", "cloud_provider", "ai_target", "ollama_url"):
+                if payload.get(key) and payload[key] != config[key]:
+                    raise Conflict("服务配置已变化，请保存并刷新后再操作")
             ok, message = task_runner.start(payload.get("action", ""), payload, scale_monitor.snapshot())
             return self._json({"ok": ok, "message": message, "config": public_config(config), "task": task_runner.snapshot()}, 200 if ok else 409)
         if parsed.path == "/api/config":
@@ -1940,7 +1968,7 @@ class OrbitHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/ai/models":
             return self._json(self._ai_models(payload))
         if parsed.path == "/api/cancel":
-            ok, message = task_runner.cancel()
+            ok, message = task_runner.cancel(payload)
             return self._json({"ok": ok, "message": message, "task": task_runner.snapshot()}, 200 if ok else 409)
         if parsed.path == "/api/commit":
             ok, message, item = task_runner.commit_pending(payload)
@@ -1955,13 +1983,13 @@ class OrbitHandler(SimpleHTTPRequestHandler):
                 200 if ok else 409,
             )
         if parsed.path == "/api/label_preview":
-            ok, message, preview = task_runner.label_preview_for_pending()
+            ok, message, preview = task_runner.label_preview_for_pending(payload)
             return self._json(
                 {"ok": ok, "message": message, "preview": preview, "task": task_runner.snapshot()},
                 200 if ok else 409,
             )
         if parsed.path == "/api/save_intake_record":
-            ok, message, record = task_runner.save_intake_record_for_pending(payload.get("reason") or "manual")
+            ok, message, record = task_runner.save_intake_record_for_pending(payload)
             return self._json(
                 {"ok": ok, "message": message, "record": record, "task": task_runner.snapshot()},
                 200 if ok else 409,
@@ -1977,27 +2005,28 @@ class OrbitHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/find/item":
             return self._json(self._find_item(payload))
         if parsed.path == "/api/find/rfid":
-            config, _scale_changed = update_runtime_config(payload)
-            return self._json(self._find_rfid(config))
+            return self._json(self._find_rfid(config_snapshot()))
         if parsed.path == "/api/discard_pending":
-            ok, message = task_runner.discard_pending()
+            ok, message = task_runner.discard_pending(payload)
             return self._json({"ok": ok, "message": message, "task": task_runner.snapshot()})
         if parsed.path == "/api/load_pending":
             ok, message = task_runner.load_pending_from_result(payload.get("result_name", ""))
             return self._json({"ok": ok, "message": message, "task": task_runner.snapshot()}, 200 if ok else 409)
         if parsed.path == "/api/rfid/probe":
-            config, _scale_changed = update_runtime_config(payload)
+            config = config_snapshot()
             return self._json(self._rfid_probe(config))
         if parsed.path == "/api/rfid/inventory":
-            config, _scale_changed = update_runtime_config(payload)
+            config = config_snapshot()
             return self._json(self._rfid_inventory(config))
         if parsed.path == "/api/rfid/release":
-            config, _scale_changed = update_runtime_config(payload)
+            config = config_snapshot()
             return self._json(self._rfid_release(config))
         if parsed.path == "/api/camera/probe":
-            config, _scale_changed = update_runtime_config(payload)
-            return self._json(self._camera_probe(config))
+            return self._json(self._camera_probe(config_snapshot()))
         return self._json({"ok": False, "message": "not found"}, 404)
+
+    def do_HEAD(self):
+        self.send_error(405)
 
     def _read_json(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -2005,9 +2034,12 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             return {}
         raw = self.rfile.read(length)
         try:
-            return json.loads(raw.decode("utf-8"))
-        except Exception:
-            return {}
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError
+            return payload
+        except ValueError as exc:
+            raise ValueError("请求内容必须为 JSON 对象") from exc
 
     def _json(self, data, status=200):
         body = json_dumps(data)
@@ -2056,7 +2088,8 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             return {
                 "ok": True,
                 "tags": self._homebox_name_options(client.get_tags()),
-                "locations": self._homebox_name_options(client.get_locations()),
+                "locations": client.get_locations(),
+                "instance_id": client.instance_id,
             }
         except HomeboxError as exc:
             return {"ok": False, "message": f"Homebox 读取失败: {exc}", "tags": [], "locations": []}
@@ -2071,14 +2104,16 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             if not client.authenticated:
                 return {"ok": False, "message": "缺少 Homebox 登录信息，无法搜索物品", "items": []}
 
-            primary = self._homebox_items_from_response(client.list_items(query or None, page_size=limit))
-            combined = {str(item.get("id") or idx): item for idx, item in enumerate(primary)}
+            primary = inventory_rows(client.list_items(query or None, page_size=limit))
+            paths = self._location_paths(client)
+            combined = {str(item["id"]): item for item in primary if item.get("id")}
             if query:
-                broad = self._homebox_items_from_response(client.list_items(None, page_size=max(limit, 100)))
-                for item in broad:
-                    if self._item_matches_query(item, query):
-                        combined[str(item.get("id") or len(combined))] = item
-            items = [self._summarize_homebox_item(item) for item in combined.values()]
+                index = client.inventory_index(max_age_seconds=5).require_complete()
+                for item in index.items:
+                    full_path = paths.get(self._location_id(item), "")
+                    if self._item_matches_query(item, query) or query.casefold() in full_path.casefold():
+                        combined[str(item["id"])] = item
+            items = [self._summarize_homebox_item(item, paths=paths, client=client) for item in combined.values()]
             if query:
                 items.sort(key=lambda item: self._find_score(item, query), reverse=True)
             return {
@@ -2100,7 +2135,15 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             if not client.authenticated:
                 return {"ok": False, "message": "缺少 Homebox 登录信息，无法读取物品"}
             item = client.get_item(item_id)
-            return {"ok": True, "item": self._summarize_homebox_item(item, detail=True)}
+            if str(item.get("id")) != item_id:
+                raise HomeboxError("返回的物品 ID 与请求不符")
+            summary = self._summarize_homebox_item(
+                item, detail=True, paths=self._location_paths(client), client=client)
+            state, owner = client.inventory_index(max_age_seconds=3).lookup(summary["rfid_code"])
+            if state == "matched" and str(owner["id"]) != item_id:
+                state = "mismatch"
+            summary["binding_status"] = state
+            return {"ok": True, "item": summary}
         except HomeboxError as exc:
             return {"ok": False, "message": f"Homebox 读取失败: {exc}"}
         except Exception as exc:
@@ -2112,48 +2155,49 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             return {"ok": False, "message": inventory.get("message") or "RFID 盘点失败", "tags": []}
         try:
             client = runtime_homebox_client(timeout=12)
-            items = self._homebox_items_from_response(client.list_items(None, page_size=200)) if client.authenticated else []
-        except Exception:
-            items = []
-
-        by_code = {}
-        by_hex = {}
-        for item in items:
-            summary = self._summarize_homebox_item(item)
-            by_code[summary["rfid_code"].upper()] = summary
-            by_hex[rfid_epc_hex(item).upper()] = summary
-
-        matched = []
+            if not client.authenticated:
+                raise HomeboxError("请先登录 Homebox")
+            index = client.inventory_index()
+            paths = self._location_paths(client) if index.metadata["state"] == "complete" else {}
+            metadata = index.metadata
+        except Exception as exc:
+            index = None
+            metadata = {"state": "unavailable", "count": 0, "total": None, "last_success_ms": None,
+                        "error": f"库存或库位不可用，{exc}"}
+        rows = []
         for tag in inventory.get("tags") or []:
-            tag_epc = str(tag.get("epc") or "").upper()
-            tag_ascii = str(tag.get("epc_ascii") or "").strip().upper()
-            item = by_hex.get(tag_epc) or by_code.get(tag_ascii)
-            row = dict(tag)
-            row["item"] = item
-            row["matched"] = item is not None
-            matched.append(row)
+            try:
+                value = bytes.fromhex(tag["epc"]).decode("ascii") if tag.get("epc") else tag.get("epc_ascii")
+            except (ValueError, UnicodeError):
+                value = None
+            state, item = index.lookup(value) if index else ("unavailable", None)
+            summary = self._summarize_homebox_item(item, paths=paths, client=client) if item else None
+            rows.append(dict(tag, status=state, item=summary, matched=state == "matched"))
+        count = sum(row["matched"] for row in rows)
         return {
-            "ok": True,
-            "message": f"{inventory.get('port')} 读到 {len(matched)} 个 RFID 标签，匹配 {sum(1 for row in matched if row.get('matched'))} 个物品",
-            "port": inventory.get("port"),
-            "tags": matched,
+            "ok": metadata["state"] == "complete",
+            "message": metadata["error"] or f"读到 {len(rows)} 个标签，匹配 {count} 个物品",
+            "port": inventory.get("port"), "inventory": metadata, "tags": rows,
         }
 
     @staticmethod
-    def _homebox_items_from_response(response):
-        if isinstance(response, list):
-            return response
-        if not isinstance(response, dict):
-            return []
-        for key in ("items", "data", "results", "rows"):
-            value = response.get(key)
-            if isinstance(value, list):
-                return value
-        if isinstance(response.get("item"), list):
-            return response["item"]
-        return []
+    def _location_id(item):
+        for key in ("locationId", "location_id", "parentId"):
+            if item.get(key):
+                return str(item[key])
+        for key in ("location", "parent"):
+            value = item.get(key)
+            if isinstance(value, dict) and value.get("id"):
+                return str(value["id"])
+        return ""
 
-    def _summarize_homebox_item(self, item: dict, detail: bool = False):
+    @staticmethod
+    def _location_paths(client):
+        return {str(row["id"]): row.get("path") or row.get("name") or ""
+                for row in client.get_locations() if row.get("id")}
+
+    def _summarize_homebox_item(self, item: dict, *, paths, client, detail=False):
+        location_id = self._location_id(item)
         location = item.get("location") if isinstance(item.get("location"), dict) else {}
         parent = item.get("parent") if isinstance(item.get("parent"), dict) else {}
         tags = item.get("tags") or item.get("labels") or []
@@ -2170,16 +2214,19 @@ class OrbitHandler(SimpleHTTPRequestHandler):
         for field in fields:
             if not isinstance(field, dict):
                 continue
-            value = field.get("textValue") or field.get("numberValue") or field.get("value") or ""
+            value = next((field[k] for k in ("textValue", "numberValue", "value") if field.get(k) not in (None, "")), "")
             field_rows.append({"name": str(field.get("name") or ""), "value": str(value)})
         summary = {
             "id": str(item.get("id") or ""),
             "name": str(item.get("name") or "未命名物品"),
             "code": display_code(item),
             "rfid_code": rfid_epc_code(item),
-            "url": item_url(config_snapshot().get("homebox_url", DEFAULT_HOMEBOX_URL), item),
+            "url": item_url(client.base_url, item),
+            "location_id": location_id,
+            "instance_id": client.instance_id,
             "location": str(
-                item.get("locationName")
+                paths.get(location_id)
+                or item.get("locationName")
                 or item.get("parentName")
                 or location.get("name")
                 or parent.get("name")
@@ -2270,14 +2317,14 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             path = "/index.html"
         rel = Path(unquote(path).lstrip("/"))
         target = (WEB_ROOT / rel).resolve()
-        if not str(target).startswith(str(WEB_ROOT.resolve())) or not target.exists() or not target.is_file():
+        if not target.is_relative_to(WEB_ROOT.resolve()) or not target.is_file():
             return self.send_error(404, "Not found")
         self._send_file(target)
 
     def _serve_log_file(self, path):
         name = Path(unquote(path)).name
         target = (LOG_DIR / name).resolve()
-        if not str(target).startswith(str(LOG_DIR.resolve())) or not target.exists() or not target.is_file():
+        if target.parent != LOG_DIR.resolve() or target.suffix.lower() not in {".png", ".jpg", ".jpeg"} or not target.is_file():
             return self.send_error(404, "Not found")
         self._send_file(target)
 
@@ -2320,8 +2367,10 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             return {"ok": False, "message": "没有可打开的 RFID 串口", "tags": []}
         try:
             baud = int(os.getenv("RFID_BAUD", "115200"))
-            with E710Reader(port=port, baudrate=baud) as reader:
+            with reader_session(port, baud) as reader:
                 inventory = reader.inventory_once(repeat=3, wait_s=1.8)
+            if inventory.get("errors") or (not inventory.get("tags") and not inventory.get("summaries")):
+                raise E710Error("读头无有效响应或盘点异常")
             tags = sorted(
                 inventory.get("tags", []),
                 key=lambda tag: -999 if tag.get("rssi_dbm") is None else int(tag.get("rssi_dbm")),
@@ -2332,7 +2381,7 @@ class OrbitHandler(SimpleHTTPRequestHandler):
                 "message": f"{port} 读到 {len(tags)} 个 RFID 标签",
                 "port": port,
                 "tags": tags,
-                "default_epc": tags[0].get("epc") if tags else None,
+                "default_epc": tags[0].get("epc") if len(tags) == 1 else None,
                 "target_payload": task_runner.rfid_payload_for_pending(),
                 "inventory": inventory,
             }
@@ -2348,7 +2397,7 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             return {"ok": False, "message": "不能控制 RFID：没有可打开的串口", "rfid": rfid}
         try:
             baud = int(os.getenv("RFID_BAUD", "115200"))
-            with E710Reader(port=port, baudrate=baud) as reader:
+            with reader_session(port, baud) as reader:
                 result = reader.probe(wait_s=1.5)
             tags = result.get("inventory", {}).get("tags", [])
             epcs = ", ".join(
@@ -2378,100 +2427,13 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             return {"ok": False, "message": "未选择 RFID 串口"}
 
         baud = int(os.getenv("RFID_BAUD", "115200"))
-        before_ok, before_error = self._test_rfid_port_open(port, baud)
-        if before_ok:
-            return {
-                "ok": True,
-                "message": f"{port} 当前可以打开，无需释放",
-                "port": port,
-                "killed": [],
-            }
-
-        candidates = self._orbit_process_candidates(port)
-        killed = []
-        for proc in candidates:
-            pid = int(proc.get("pid") or 0)
-            if not pid:
-                continue
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                )
-                killed.append(proc)
-            except Exception as exc:
-                proc["kill_error"] = str(exc)
-
-        time.sleep(0.6)
-        after_ok, after_error = self._test_rfid_port_open(port, baud)
-        if after_ok:
-            message = f"{port} 已释放，可打开；结束了 {len(killed)} 个 O.R.B.I.T. 子进程"
-        elif killed:
-            message = f"{port} 仍无法打开；已结束 {len(killed)} 个 O.R.B.I.T. 子进程，可能被外部串口工具占用"
-        else:
-            message = f"{port} 无法打开，且没有发现可安全结束的 O.R.B.I.T. 子进程"
-        return {
-            "ok": after_ok,
-            "message": message,
-            "port": port,
-            "killed": killed,
-            "before_error": before_error,
-            "after_error": after_error,
-        }
-
-    @staticmethod
-    def _test_rfid_port_open(port: str, baud: int):
         try:
-            with E710Reader(port=port, baudrate=baud):
+            with reader_session(port, baud):
                 pass
-            return True, None
+            return {"ok": True, "message": f"{port} 可用，检查句柄已释放", "port": port}
         except Exception as exc:
-            return False, str(exc)
-
-    @staticmethod
-    def _orbit_process_candidates(port: str):
-        if os.name != "nt":
-            return []
-        project_root = str(PROJECT_ROOT).lower()
-        port_text = str(port or "").lower()
-        script = f"""
-$root = {json.dumps(project_root)}
-$port = {json.dumps(port_text)}
-$selfPid = {os.getpid()}
-Get-CimInstance Win32_Process | Where-Object {{
-  $_.ProcessId -ne $selfPid -and $_.CommandLine -and
-  (
-    $_.CommandLine.ToLower().Contains($root) -or
-    $_.CommandLine.ToLower().Contains('\\vision\\')
-  ) -and
-  (
-    $_.CommandLine.ToLower().Contains($port) -or
-    $_.CommandLine.ToLower().Contains('rfid') -or
-    $_.CommandLine.ToLower().Contains('e710') -or
-    $_.CommandLine.ToLower().Contains('main.py') -or
-    $_.CommandLine.ToLower().Contains('web_gui.py')
-  )
-}} | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress
-"""
-        try:
-            raw = run_powershell_text(script, timeout=8)
-            if not raw:
-                return []
-            data = json.loads(raw)
-            rows = data if isinstance(data, list) else [data]
-            return [
-                {
-                    "pid": int(row.get("ProcessId") or 0),
-                    "name": str(row.get("Name") or ""),
-                    "command": str(row.get("CommandLine") or "")[:220],
-                }
-                for row in rows
-                if row.get("ProcessId")
-            ]
-        except Exception:
-            return []
+            return {"ok": False, "port": port, "owner": dict(_reader_owner),
+                    "message": f"{port} 无法打开，未结束任何进程。{exc}"}
 
     def _camera_probe(self, config: dict):
         if config_bool(config.get("aux_camera_enabled"), "1") != "1":
@@ -2606,8 +2568,9 @@ Get-CimInstance Win32_Process | Where-Object {{
         if provider not in {"openai", "gemini"}:
             provider = "openai"
         config = config_snapshot()
-        api_key = str(payload.get("api_key") or config.get("ai_api_key") or "").strip()
         base = normalize_openai_base_url(payload.get("base_url") or config.get("ai_api_base"), provider)
+        saved = config.get("ai_api_key") if (base == config.get("ai_api_base") and provider == config["cloud_provider"]) else None
+        api_key = str(payload.get("api_key") or saved or "").strip()
         return list_openai_compatible_models(provider, base, api_key, timeout=8)
 
 

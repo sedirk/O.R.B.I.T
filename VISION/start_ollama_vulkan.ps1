@@ -53,7 +53,7 @@ if ($running -and $Restart) {
 $env:OLLAMA_VULKAN = "1"
 $env:HTTP_PROXY = "http://127.0.0.1:10808"
 $env:HTTPS_PROXY = "http://127.0.0.1:10808"
-$env:NO_PROXY = "localhost,127.0.0.1,::1,192.168.31.3"
+$env:NO_PROXY = "localhost,127.0.0.1,::1,$env:NO_PROXY"
 
 Write-Host "Starting Ollama with Vulkan and v2rayN proxy env..."
 Write-Host "Logs:"

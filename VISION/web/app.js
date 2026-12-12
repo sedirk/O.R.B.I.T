@@ -6,7 +6,15 @@ const state = {
   lastResult: null,
   lastLogs: "",
   eventReady: false,
-  pendingId: null,
+  task: null,
+  pending: null,
+  stale: false,
+  dirty: false,
+  lastStatusAt: 0,
+  busy: false,
+  sending: false,
+  imageReady: false,
+  closeDialog: null,
   hasPending: false,
   hasCommitted: false,
   autoSelection: null,
@@ -18,14 +26,15 @@ const state = {
   selectedOllama: null,
   activeModule: "overview",
   controlsHydrated: false,
+  savedConfig: {},
   homeboxOptionsKey: "",
-  homeboxOptionsLoading: false,
+  optionsRequest: 0,
+  instanceId: "",
+  locationId: "",
+  locationInstance: "",
   homeboxTags: [],
   homeboxLocations: [],
   homeboxConfigDirty: false,
-  rfidInventory: null,
-  labelPreview: null,
-  labelOptionDirtyUntil: 0,
   appMode: "intake",
   findDbRows: [],
   findRfidRows: [],
@@ -36,13 +45,44 @@ const state = {
   findSelectedUrl: "",
   findTracking: false,
   findTrackTimer: null,
-  findTrackBusy: false,
   findTrackTarget: null,
   findTrackLastTag: null,
   findTrackUpdatedAt: null,
+  findTrackSeenAt: null,
 };
 
+// A late response must not update another selection, including the same row
+// number in a replacement result set. Some readers finish even after abort().
+const findRequests = new Map();
+function cancelFindRequest(kind) {
+  const request = findRequests.get(kind);
+  findRequests.delete(kind);
+  request?.abort();
+  if (request && kind === "search") {
+    state.findDbLoaded = false;
+    $("findCount").textContent = "已取消";
+    renderFindList("findResults", [], "db", "搜索已取消");
+  } else if (request && kind === "scan") {
+    $("findRfidCount").textContent = "已取消";
+    renderFindList("findRfidResults", [], "rfid", "盘点已取消");
+  }
+}
+
+function beginFindRequest(kind) {
+  cancelFindRequest(kind);
+  const request = new AbortController();
+  findRequests.set(kind, request);
+  return request;
+}
+
+function resetFindRequests() {
+  for (const kind of findRequests.keys()) cancelFindRequest(kind);
+  stopFindRfidTracking();
+}
+
 let configSaveTimer = null;
+let configSave = Promise.resolve(true);
+let pendingConfig = false;
 const THEME_STORAGE_KEY = "orbitTheme.v2";
 
 function applyTheme(theme) {
@@ -135,60 +175,169 @@ function setChecked(id, value) {
   if (el) el.checked = value === true || value === "1" || value === 1 || value === "true";
 }
 
-function petLabelEnabled() {
-  return fieldChecked("labelPrintPet", fieldChecked("printPetLabels", true));
+function guardFor(pending) {
+  if (!pending?.id || !pending.operation_id || !Number.isInteger(pending.revision)) return null;
+  return {
+    pending_id: pending.id,
+    operation_id: pending.operation_id,
+    revision: pending.revision,
+    committed_item_id: pending.committed_item?.id || "",
+  };
 }
 
-function rfidLabelEnabled() {
-  return fieldChecked("labelWriteRfid", fieldChecked("writeRfidTags", true));
+function sameVersion(a, b) {
+  return a?.id === b?.id && a?.operation_id === b?.operation_id &&
+    a?.revision === b?.revision && a?.committed_item?.id === b?.committed_item?.id;
 }
 
-function syncLabelOption(sourceId, targetId) {
-  const source = $(sourceId);
-  const target = $(targetId);
-  if (source && target) target.checked = source.checked;
-  state.labelOptionDirtyUntil = Date.now() + 1500;
-  scheduleSaveRuntimeConfig();
+function workflowNotice(text) {
+  $("workflowNotice").hidden = !text;
+  $("workflowText").textContent = text;
+  $("reloadTask").hidden = !state.stale;
+  if (text) appendLog(text);
 }
 
-function applyLabelOptionState(config, force = false) {
-  const ids = ["printPetLabels", "labelPrintPet", "writeRfidTags", "labelWriteRfid"];
-  const optionsModal = $("labelOptionsModal");
-  if (!force && optionsModal && !optionsModal.hidden) return;
-  if (!force && Date.now() < state.labelOptionDirtyUntil) return;
-  if (!force && ids.some((id) => $(id) === document.activeElement)) return;
-  setChecked("printPetLabels", config.print_pet_labels ?? "1");
-  setChecked("labelPrintPet", config.print_pet_labels ?? "1");
-  setChecked("writeRfidTags", config.write_rfid_tags ?? "1");
-  setChecked("labelWriteRfid", config.write_rfid_tags ?? "1");
+function staleTask(message = "其他页面已更换物品或修改记录。请载入最新任务后重新核对。") {
+  state.stale = true;
+  state.closeDialog?.(null);
+  workflowNotice(message);
+  setBusy();
 }
 
-function setBusy(running) {
-  ["capture", "identifySelection", "diagnose", "restartOllama"].forEach((id) => {
-    $(id).disabled = running;
+function acceptTask(task, owned = false) {
+  const prior = state.task;
+  const pending = task.pending_item || null;
+  if (state.stale && !owned) return;
+  // A capture started on this page can finish via SSE. Once there is evidence
+  // or a draft on screen, only our own API response may change its identity.
+  if (!owned && prior && (state.pending || prior.capture_id || prior.running)) {
+    const finishing = prior.running && !state.pending && prior.id && prior.id === task.id;
+    if (!finishing && (!sameVersion(state.pending, pending) || prior.capture_id !== task.capture_id)) {
+      staleTask();
+      return;
+    }
+    if (prior.running && prior.id !== task.id) return staleTask();
+  }
+  if (pending && (!guardFor(pending) ||
+      (pending.capture_id && task.capture_id && pending.capture_id !== task.capture_id) ||
+      (pending.source_image_name && task.latest_image && pending.source_image_name !== task.latest_image) ||
+      (pending.result_name && task.latest_result && pending.result_name !== task.latest_result))) {
+    staleTask("记录与采集信息不一致，请载入最新任务或重新拍照。");
+    return;
+  }
+  const newVersion = !sameVersion(state.pending, pending);
+  state.stale = false;
+  state.task = task;
+  state.pending = pending;
+  state.hasPending = !!pending;
+  state.hasCommitted = !!pending?.committed_item?.id;
+  renderTask(task, pending);
+  if (newVersion || !prior) renderPending(pending);
+  setBusy();
+}
+
+function canEdit() {
+  return state.hasPending && !state.hasCommitted && !state.pending.commit_operation &&
+    !state.busy && !state.stale && !state.task?.running;
+}
+
+function setBusy() {
+  const running = !!state.task?.running;
+  const locked = !state.task || state.busy || running || state.stale;
+  const valid = !locked && !!guardFor(state.pending);
+  const canLabel = valid && state.hasCommitted && !!pendingCode(state.pending);
+  ["capture", "importRecord", "diagnose", "restartOllama"].forEach((id) => {
+    $(id).disabled = locked;
   });
-  $("identifySelection").disabled = running || !state.lastImage;
-  $("scanWrite").disabled = running || !state.hasPending || state.hasCommitted;
-  $("labelPreviewButton").disabled = running || !state.hasCommitted;
-  $("labelWrite").disabled = running || !state.hasCommitted;
-  $("cancel").disabled = !running;
+  $("identifySelection").disabled = locked || !state.imageReady || !state.task?.capture_id ||
+    state.hasCommitted || !!state.pending?.commit_operation;
+  $("resetSelection").disabled = locked || !state.imageReady;
+  $("scanWrite").disabled = !valid || state.hasCommitted;
+  $("savePending").disabled = !valid;
+  $("discardPending").disabled = !valid;
+  $("labelPreviewButton").disabled = !canLabel;
+  $("labelPreviewRefresh").disabled = !canLabel;
+  $("labelWrite").disabled = !canLabel;
+  $("cancel").disabled = state.busy || state.stale || !running;
+  $("reloadTask").disabled = state.busy;
+  setEditorEnabled(canEdit());
+}
+
+async function runIntake(action, needsConfig = true) {
+  if (state.busy || state.stale || !state.task) return;
+  const snapshot = state.pending;
+  state.busy = true;
+  workflowNotice("");
+  setBusy();
+  try {
+    if (needsConfig && !await configReady()) throw new Error("配置未保存，请先核对设备与服务设置。");
+    if (!state.stale) await action(snapshot);
+  } catch (err) {
+    if (!state.stale) workflowNotice(err.message || String(err));
+  } finally {
+    state.busy = false;
+    setBusy();
+  }
+}
+
+async function submitTask(path, fields, snapshot = null) {
+  if (state.stale || (snapshot && (!sameVersion(snapshot, state.pending) || !guardFor(snapshot)))) {
+    staleTask();
+    return null;
+  }
+  state.sending = true;
+  try {
+    const data = await post(path, { ...fields, ...guardFor(snapshot) });
+    const task = data.task;
+    const pending = task?.pending_item;
+    if (!task) {
+      staleTask(data.message || "任务状态未知，请刷新后核对。");
+      return null;
+    }
+    if (snapshot) {
+      const discarded = path === "/api/discard_pending" && data.ok && !pending;
+      const sameItem = pending?.id === snapshot.id && pending?.operation_id === snapshot.operation_id;
+      const partial = (path === "/api/commit" && data.item && pending?.commit_operation && !pending.committed_item) ||
+        (path === "/api/write_labels" && data.result);
+      const increments = path === "/api/commit" || path === "/api/write_labels" ||
+        (path === "/api/save_intake_record" && !!fields.editable);
+      const revision = snapshot.revision + Number(increments && !!(data.ok || partial));
+      const targetChanged = path !== "/api/commit" &&
+        pending?.committed_item?.id !== snapshot.committed_item?.id;
+      if (!discarded && (!sameItem || pending?.revision !== revision || targetChanged)) {
+        staleTask(data.message || undefined);
+        return null;
+      }
+    }
+    acceptTask(task, !!snapshot || !!data.ok);
+    if (state.stale) return null;
+    workflowNotice(data.message || (data.ok ? "请求已处理" : "操作失败，请核对当前记录。"));
+    return data;
+  } catch (err) {
+    staleTask("连接中断，操作结果未知。请先载入最新任务，核对后再决定是否重试。");
+    return null;
+  } finally {
+    state.sending = false;
+  }
 }
 
 function setAppMode(mode) {
   state.appMode = mode === "find" ? "find" : "intake";
-  if (state.appMode !== "find") stopFindRfidTracking(false);
+  if (state.appMode !== "find") resetFindRequests();
   $("intakePanel").hidden = state.appMode !== "intake";
   $("finderPanel").hidden = state.appMode !== "find";
   document.querySelectorAll("[data-app-mode]").forEach((button) => {
     button.classList.toggle("active", button.dataset.appMode === state.appMode);
   });
   if (state.appMode === "find" && !state.findDbLoaded) {
-    window.setTimeout(runFindSearch, 0);
+    runFindSearch();
   }
 }
 
 function render(payload) {
   if (!payload) return;
+  if (payload.time && payload.time < state.lastStatusAt) return;
+  state.lastStatusAt = payload.time || state.lastStatusAt;
 
   const config = payload.config || {};
   applyConfigToControls(config);
@@ -199,13 +348,13 @@ function render(payload) {
   setText("findProfile", `${config.homebox_url || "Homebox"} · ${systemLabel(payload.system?.rfid?.available ? "RFID 可用" : "RFID 未就绪")}`);
 
   const scale = payload.scale || {};
-  $("weight").textContent = fmtWeight(scale.weight_g);
+  $("weight").textContent = fmtWeight(scale.connected && scale.stable ? scale.weight_g : null);
   const stable = $("stable");
   stable.classList.remove("ok", "warn", "bad");
   if (!scale.connected) {
     stable.textContent = "未连接";
     stable.classList.add("bad");
-  } else if (scale.stable) {
+  } else if (scale.stable && scale.weight_g != null) {
     stable.textContent = "稳定";
     stable.classList.add("ok");
   } else {
@@ -226,10 +375,7 @@ function render(payload) {
   $("ollamaPs").textContent = selectedOllama.ps || system.ollama?.ps || "AI 未返回运行模型";
   renderModuleStatus(system, scale, config, payload.task || {});
   renderDevices(system, scale);
-  const task = payload.task || {};
-  const pending = task.pending_item || null;
-  renderTask(task, pending);
-  renderPending(pending, task);
+  if (payload.task && !state.sending) acceptTask(payload.task);
 }
 
 function systemLabel(text) {
@@ -304,13 +450,6 @@ function renderModuleStatus(system, scale, config, task) {
   populatePortSelect("scalePort", serialPorts, scale.port || config.scale_port || "auto", true);
   const configuredRfid = config.rfid_port || (rfid.ports || [])[0]?.device || "";
   populatePortSelect("rfidPort", rfid.ports && rfid.ports.length ? rfid.ports : serialPorts, configuredRfid, false);
-  if ($("scaleBaud") && config.scale_baud) $("scaleBaud").value = String(config.scale_baud);
-  setCameraControls(config);
-  applyLabelOptionState(config);
-  const homeboxInput = $("homeboxConfigUrl");
-  if (homeboxInput && document.activeElement !== homeboxInput) {
-    homeboxInput.value = config.homebox_url || homebox.url || homeboxInput.value;
-  }
   setText("homeboxAuthState", config.homebox_has_token || config.homebox_has_password ? "已配置" : "未配置");
 }
 
@@ -395,7 +534,9 @@ function deviceRow(name, ok, text, warn = false) {
 
 function renderTask(task, pending = null) {
   const running = !!task.running;
-  setBusy(running);
+  const incomplete = (task.action === "capture" && (!task.capture_id || !task.latest_image)) ||
+    (task.action === "identify_selection" && !pending);
+  const success = task.returncode === 0 && !incomplete && !task.error;
   const timeoutMs = Number(task.timeout_seconds || 0) * 1000;
   const elapsedMs = task.started_at ? Math.max(0, Date.now() - Number(task.started_at)) : 0;
   const limitText = timeoutMs ? ` / 上限 ${fmtDuration(timeoutMs)}` : "";
@@ -403,7 +544,7 @@ function renderTask(task, pending = null) {
   $("taskTitle").textContent = running
     ? `${task.label || task.action || "任务"} · 运行中`
     : task.label
-      ? `${task.label} · ${task.timed_out ? "超时终止" : task.returncode === 0 ? "完成" : "结束"}`
+      ? `${task.label} · ${task.timed_out ? "超时终止" : success ? "完成" : "失败或已取消"}`
       : "空闲";
 
   $("taskState").textContent = running
@@ -419,119 +560,127 @@ function renderTask(task, pending = null) {
     $("logBox").scrollTop = $("logBox").scrollHeight;
   }
 
-  const pendingPreviewName = pending ? pending.source_image_name || pending.image_name : null;
-  const pendingMatchesTask = !!(
-    pendingPreviewName &&
-    pending?.result_name &&
-    task.latest_result &&
-    pending.result_name === task.latest_result
-  );
-  const previewImage = pendingMatchesTask ? pendingPreviewName : task.latest_image;
-
-  if (previewImage && previewImage !== state.lastImage) {
-    const requestedSelection = task.request_selection ? clampSelection(task.request_selection) : null;
+  const preview = pending ? pending.source_image_name || pending.image_name : task.latest_image;
+  if ((preview || null) !== state.lastImage) {
+    state.selection = task.request_selection ? clampSelection(task.request_selection) : null;
     state.autoSelection = null;
     state.autoSelectionKey = null;
-    showLogImage("preview", "emptyPreview", previewImage, "lastImage");
-    if (requestedSelection) {
-      state.selection = requestedSelection;
-      state.userSelectionDirty = true;
-      renderSelectionBox();
-    } else {
-      state.userSelectionDirty = false;
-      resetSelection();
-    }
+    state.userSelectionDirty = !!state.selection;
+    state.pointer = null;
+    state.imageReady = false;
+    $("selectionBox").style.display = "none";
+    showLogImage("preview", "emptyPreview", preview, "lastImage");
   }
-
-  if (task.latest_aux_image && task.latest_aux_image !== state.lastAuxImage) {
-    showLogImage("auxPreview", "emptyAuxPreview", task.latest_aux_image, "lastAuxImage");
-  }
-
-  if (task.latest_result) {
-    state.lastResult = task.latest_result;
-  }
-  if (task.latest_selection) {
-    const selectionKey = JSON.stringify(task.latest_selection);
+  showLogImage("auxPreview", "emptyAuxPreview",
+    pending ? pending.aux_image_name : task.latest_aux_image, "lastAuxImage");
+  state.lastResult = (pending ? pending.result_name : task.latest_result) || null;
+  if (task.latest_selection && preview) {
+    const key = JSON.stringify(task.latest_selection);
     state.autoSelection = clampSelection(task.latest_selection);
-    if (state.userSelectionDirty) {
-      renderSelectionBox();
-      return;
-    }
-    if (!state.userSelectionDirty && selectionKey !== state.autoSelectionKey) {
-      state.autoSelectionKey = selectionKey;
+    if (!state.userSelectionDirty && key !== state.autoSelectionKey) {
+      state.autoSelectionKey = key;
       state.selection = { ...state.autoSelection };
       renderSelectionBox();
     }
   }
 }
 
-function renderPending(pending, task = {}) {
-  const wasCommitted = state.hasCommitted;
-  state.hasPending = !!pending;
-  state.hasCommitted = !!pending?.committed_item;
-  const running = $("cancel").disabled === false;
-  $("scanWrite").disabled = running || !pending || state.hasCommitted;
-  $("labelPreviewButton").disabled = running || !state.hasCommitted;
-  $("labelWrite").disabled = running || !state.hasCommitted;
-  $("discardPending").disabled = running || !pending;
-
+function renderPending(pending) {
+  state.dirty = false;
+  const operation = pending?.commit_operation;
+  const retry = operation && !state.hasCommitted;
+  $("commitLabel").textContent = retry ? "继续入库" : "入库";
+  $("commitStatus").hidden = !retry;
+  $("commitStatus").textContent = retry ? [
+    operation.item_id ? "已建档，继续处理未完成步骤" : "入库待核对，请继续原操作",
+    operation.asset_code, operation.item_id, operation.error,
+  ].filter(Boolean).join(" · ") : "";
+  $("labelStatus").hidden = !state.hasCommitted;
+  $("labelStatus").textContent = !state.hasCommitted ? "" : pendingCode(pending)
+    ? labelOutcome(pending)
+    : "没有一致的正式资产编号，已暂停写签。请核对 Homebox。";
+  renderLabelPreview(pending?.label_preview || pending?.label_result || null);
+  $("measurements").hidden = !pending;
+  $("tagSuggestions").hidden = true;
+  $("locationSuggestions").hidden = true;
+  state.locationId = "";
+  state.locationInstance = "";
+  setEditorEnabled(false, true);
   if (!pending) {
-    state.pendingId = null;
-    state.hasCommitted = false;
-    state.labelPreview = null;
     $("editorStatus").textContent = "识别后可编辑";
-    setEditorEnabled(false, true);
-    renderLabelPreview(null);
     return;
   }
-
-  setEditorEnabled(!state.hasCommitted);
-  $("editorStatus").textContent = state.hasCommitted
-    ? `${pending.editable?.name || "未命名物品"} · 已入库`
-    : `${pending.editable?.name || "未命名物品"} · 待确认`;
-  const previewName = pending.source_image_name || pending.image_name;
-  if (!task.latest_image) {
-    showLogImage("preview", "emptyPreview", previewName, "lastImage");
-  }
-  showLogImage("auxPreview", "emptyAuxPreview", pending.aux_image_name, "lastAuxImage");
-  if (pending.result_name) state.lastResult = pending.result_name;
-  renderLabelPreview(pending.label_preview || pending.label_result || (state.pendingId === pending.id ? state.labelPreview : null));
-  if (state.pendingId === pending.id) {
-    if (!wasCommitted && state.hasCommitted && pending.editable?.asset_code) {
-      $("fieldAssetCode").value = pending.editable.asset_code;
-    }
-    return;
-  }
-  state.pendingId = pending.id;
-
   const editable = pending.editable || {};
+  const raw = pending.raw_measurement || pending.measurement || {};
+  const measured = sizeFromMeasurement(raw);
+  const ai = pending.ai || {};
+  const status = state.hasCommitted ? "已入库" : retry ? "待续办" : "待确认";
+  $("editorStatus").textContent = (editable.name || "未命名物品") + " · " + status;
+  $("measurements").textContent = "采集读数 · " + fmtWeight(raw.weight_g) + " · " +
+    (measured || "无尺寸") + (raw.measurement_reliable === false ? " · 深度不可靠，请手工核对尺寸" : "");
   $("fieldName").value = editable.name || "";
   $("fieldCategory").value = editable.category || "";
   $("fieldManufacturer").value = editable.manufacturer || "";
   $("fieldModel").value = editable.model || "";
-  $("fieldQuantity").value = editable.quantity || 1;
+  $("fieldQuantity").value = editable.quantity ?? 1;
   $("fieldWeight").value = editable.weight_g ?? "";
-  $("fieldSize").value = editable.size || sizeFromMeasurement(editable);
-  $("fieldAssetCode").value = editable.asset_code || editable.assetId || editable.asset_id || "";
-  $("fieldTags").value = editable.tags || "";
+  const unreliable = raw.measurement_reliable === false && !pending.measurement?.dimensions_confirmed;
+  $("fieldWidth").value = unreliable ? "" : editable.width_mm ?? "";
+  $("fieldHeight").value = unreliable ? "" : editable.height_mm ?? "";
+  $("fieldSize").value = editable.size || ai.size || "";
+  $("fieldAssetCode").value = editable.asset_code || operation?.asset_code || pendingCode(pending);
+  $("fieldTags").value = Array.isArray(editable.tags) ? editable.tags.join(", ") : editable.tags || "";
   $("fieldLocation").value = editable.suggested_location || "";
+  state.locationId = editable.location_id || "";
+  state.locationInstance = editable.instance_id || pending.instance_id || "";
+  restoreLocation();
+  const suggestions = ai.suggested_new_tags;
+  const tags = ai.context_candidates?.tags;
+  const tagHints = [];
+  if (Array.isArray(tags) && tags.length) tagHints.push("已有候选 · " + tags.slice(0, 5).join("、"));
+  if (Array.isArray(suggestions) && suggestions.length) {
+    tagHints.push("AI 建议新增 · " + suggestions.join("、") + "（按需手工加入，入库前另行确认）");
+  }
+  if (tagHints.length && !state.hasCommitted && !retry) {
+    $("tagSuggestions").hidden = false;
+    $("tagSuggestions").textContent = tagHints.join("　");
+  }
+  const locations = ai.context_candidates?.locations;
+  if (Array.isArray(locations) && locations.length && !state.hasCommitted && !retry) {
+    $("locationSuggestions").hidden = false;
+    $("locationSuggestions").textContent = "候选位置 · " +
+      locations.slice(0, 3).map((row) => row?.path || row?.name || row).join("、");
+  }
   $("fieldDescription").value = editable.description || "";
   $("fieldReasoning").value = editable.reasoning || "";
 }
 
 function showLogImage(imageId, emptyId, imageName, stateKey) {
-  if (!imageName || imageName === state[stateKey]) return;
-  state[stateKey] = imageName;
+  const name = imageName || null;
+  if (name === state[stateKey]) return;
+  state[stateKey] = name;
   const img = $(imageId);
+  const empty = $(emptyId);
+  img.style.display = "none";
+  img.removeAttribute("src");
+  empty.style.display = "";
+  empty.textContent = name ? "正在载入…" : imageId === "preview" ? "暂无图像" : "暂无辅助图";
+  if (!name) return;
   img.onload = () => {
+    if (state[stateKey] !== name) return;
+    img.style.display = "block";
+    empty.style.display = "none";
     if (imageId === "preview") {
+      state.imageReady = true;
       ensureDefaultSelection();
       renderSelectionBox();
+      setBusy();
     }
   };
-  img.src = `/logs/${encodeURIComponent(imageName)}?t=${Date.now()}`;
-  img.style.display = "block";
-  $(emptyId).style.display = "none";
+  img.onerror = () => {
+    if (state[stateKey] === name) empty.textContent = "图片读取失败，请核对记录";
+  };
+  img.src = logImageUrl(name);
 }
 
 function imageRect() {
@@ -560,8 +709,8 @@ function imageRect() {
 }
 
 function clampSelection(sel) {
-  const x = Math.max(0, Math.min(0.99, sel.x));
-  const y = Math.max(0, Math.min(0.99, sel.y));
+  const x = Math.max(0, Math.min(0.97, sel.x));
+  const y = Math.max(0, Math.min(0.97, sel.y));
   const w = Math.max(0.03, Math.min(1 - x, sel.w));
   const h = Math.max(0.03, Math.min(1 - y, sel.h));
   return { x, y, w, h };
@@ -622,7 +771,7 @@ function selectionMode(point, sel) {
 function attachSelectionHandlers() {
   const wrap = $("preview").parentElement;
   wrap.addEventListener("pointerdown", (event) => {
-    if (!state.lastImage) return;
+    if (!state.imageReady || state.stale || state.busy) return;
     const point = pointToSelection(event);
     if (!point) return;
     event.preventDefault();
@@ -654,8 +803,8 @@ function attachSelectionHandlers() {
       const dx = point.x - active.start.x;
       const dy = point.y - active.start.y;
       state.selection = clampSelection({
-        x: active.original.x + dx,
-        y: active.original.y + dy,
+        x: Math.min(1 - active.original.w, active.original.x + dx),
+        y: Math.min(1 - active.original.h, active.original.y + dy),
         w: active.original.w,
         h: active.original.h,
       });
@@ -705,6 +854,8 @@ function setEditorEnabled(enabled, clearValues = false) {
     "fieldModel",
     "fieldQuantity",
     "fieldWeight",
+    "fieldWidth",
+    "fieldHeight",
     "fieldSize",
     "fieldAssetCode",
     "fieldTags",
@@ -718,7 +869,7 @@ function setEditorEnabled(enabled, clearValues = false) {
   syncEditorOptionControls(enabled, clearValues);
 }
 
-function syncEditorOptionControls(enabled = state.hasPending && !state.hasCommitted, clearValues = false) {
+function syncEditorOptionControls(enabled = canEdit(), clearValues = false) {
   [
     ["fieldTagSelect", state.homeboxTags.length],
     ["fieldLocationSelect", state.homeboxLocations.length],
@@ -749,12 +900,22 @@ function setNamedOptions(selectId, rows, placeholder) {
   first.value = "";
   first.textContent = placeholder;
   select.appendChild(first);
+  const paths = new Map();
+  if (selectId === "fieldLocationSelect") {
+    for (const row of rows) {
+      const path = row.path || row.name;
+      paths.set(path, (paths.get(path) || 0) + 1);
+    }
+  }
   (rows || []).forEach((row) => {
     const name = typeof row === "string" ? row : row?.name;
     if (!name) return;
     const option = document.createElement("option");
-    option.value = name;
-    option.textContent = name;
+    const location = selectId === "fieldLocationSelect";
+    if (location && !row.id) return;
+    option.value = location ? row.id : name;
+    option.textContent = location ? row.path || name : name;
+    if (location && paths.get(option.textContent) > 1) option.textContent += " · " + row.id;
     if (row?.description) option.title = row.description;
     select.appendChild(option);
   });
@@ -764,29 +925,45 @@ function setNamedOptions(selectId, rows, placeholder) {
 
 async function loadHomeboxOptions(force = false) {
   const key = homeboxOptionsKey();
-  if (state.homeboxOptionsLoading || (!force && state.homeboxOptionsKey === key)) return;
-  state.homeboxOptionsLoading = true;
-  setNamedOptions("fieldTagSelect", [], "读取标签中...");
-  setNamedOptions("fieldLocationSelect", [], "读取位置中...");
+  if (state.homeboxConfigDirty || (!force && key === state.homeboxOptionsKey)) return;
+  const request = ++state.optionsRequest;
+  state.homeboxOptionsKey = "";
+  state.homeboxTags = [];
+  state.homeboxLocations = [];
+  state.instanceId = "";
+  setNamedOptions("fieldTagSelect", [], "读取标签中…");
+  setNamedOptions("fieldLocationSelect", [], "读取位置中…");
   try {
     const data = await fetch("/api/homebox/options", { cache: "no-store" }).then((r) => r.json());
+    if (request !== state.optionsRequest || key !== homeboxOptionsKey()) return;
+    if (!data.ok || !data.instance_id) throw new Error(data.message || "未取得 Homebox 实例");
     state.homeboxOptionsKey = key;
+    state.instanceId = data.instance_id;
     state.homeboxTags = data.tags || [];
     state.homeboxLocations = data.locations || [];
     setNamedOptions("fieldTagSelect", state.homeboxTags, state.homeboxTags.length ? "添加已有标签" : "无已有标签");
     setNamedOptions("fieldLocationSelect", state.homeboxLocations, state.homeboxLocations.length ? "选择已有位置" : "无已有位置");
-    if (!data.ok) appendLog(data.message || "Homebox 选项读取失败");
+    restoreLocation();
   } catch (err) {
-    state.homeboxOptionsKey = "";
-    state.homeboxTags = [];
-    state.homeboxLocations = [];
+    if (request !== state.optionsRequest) return;
     setNamedOptions("fieldTagSelect", [], "标签读取失败");
     setNamedOptions("fieldLocationSelect", [], "位置读取失败");
-    appendLog(`Homebox 选项读取失败: ${err}`);
-  } finally {
-    state.homeboxOptionsLoading = false;
-    syncEditorOptionControls();
+    appendLog("Homebox 选项读取失败 · " + err);
   }
+}
+
+function restoreLocation() {
+  if (!state.locationId || state.locationInstance !== state.instanceId) return;
+  const row = state.homeboxLocations.find((location) => location.id === state.locationId);
+  if (!row) return;
+  $("fieldLocationSelect").value = row.id;
+  $("fieldLocation").value = row.path || row.name;
+}
+
+function clearLocationId() {
+  $("fieldLocationSelect").value = "";
+  state.locationId = "";
+  state.locationInstance = "";
 }
 
 function addSelectedHomeboxTag() {
@@ -804,20 +981,38 @@ function addSelectedHomeboxTag() {
 }
 
 function applySelectedHomeboxLocation() {
-  const select = $("fieldLocationSelect");
-  const value = select?.value || "";
-  if (!value) return;
-  $("fieldLocation").value = value;
-  select.value = "";
+  const id = fieldValue("fieldLocationSelect");
+  if (!id) {
+    clearLocationId();
+    $("fieldLocation").value = "";
+    return;
+  }
+  state.locationId = id;
+  state.locationInstance = state.instanceId;
+  restoreLocation();
 }
 
-function homeboxLocationExistsExact(name) {
-  const target = String(name || "").trim();
-  if (!target) return true;
-  return state.homeboxLocations.some((row) => {
-    const locationName = typeof row === "string" ? row : row?.name;
-    return locationName === target;
-  });
+function resolveLocation(fields) {
+  const name = fields.suggested_location;
+  if (!name && !state.locationId) return;
+  if (state.locationId && state.locationInstance !== state.instanceId) {
+    throw new Error("Homebox 实例已变更，请重新选择位置。");
+  }
+  const matches = state.homeboxLocations.filter((row) => state.locationId
+    ? row.id === state.locationId
+    : row.path === name || row.name === name);
+  if (matches.length > 1) throw new Error("存在同名位置，请从列表选择完整路径。");
+  const row = matches[0];
+  if (row) {
+    fields.location_id = row.id;
+    fields.suggested_location = row.path || row.name;
+  } else if (state.locationId || name.includes(" / ")) {
+    throw new Error("该位置不存在或已变更，请刷新并重新选择。");
+  } else if (confirm("未找到该位置，确认新建位置「" + name + "」？")) {
+    fields.create_missing_location = true;
+  } else {
+    throw new Error("已取消新建位置，未提交入库。");
+  }
 }
 
 function escapeHtml(value) {
@@ -829,24 +1024,17 @@ function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
-async function post(path, payload = {}) {
+async function post(path, payload = {}, signal) {
   const res = await fetch(path, {
     method: "POST",
+    signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) appendLog(data.message || `请求失败 ${res.status}`);
+  if (!res.ok && !signal?.aborted) appendLog(data.message || `请求失败 ${res.status}`);
+  if (!res.ok) data.ok = false;
   return data;
-}
-
-async function refreshStatusNow() {
-  try {
-    const data = await fetch("/api/status", { cache: "no-store" }).then((r) => r.json());
-    render(data);
-  } catch (err) {
-    appendLog(`状态刷新失败: ${err}`);
-  }
 }
 
 function selectedOllamaTarget() {
@@ -865,7 +1053,7 @@ function defaultCloudBase(provider = "openai") {
 
 function normalizeOllamaHost(value) {
   let text = String(value || "").trim();
-  if (!text) return "http://127.0.0.1:11434";
+  if (!text) return "";
   if (!/^https?:\/\//i.test(text)) text = `http://${text}`;
   try {
     const url = new URL(text);
@@ -875,17 +1063,19 @@ function normalizeOllamaHost(value) {
     url.hash = "";
     return url.toString().replace(/\/$/, "");
   } catch {
-    return "http://127.0.0.1:11434";
+    return "";
   }
 }
 
 function ollamaBaseUrl() {
-  if (selectedOllamaTarget() === "local") return "http://127.0.0.1:11434";
-  return normalizeOllamaHost($("ollamaLanHost").value || "192.168.31.164:11434");
+  if (selectedOllamaTarget() !== "lan") return "http://127.0.0.1:11434";
+  return normalizeOllamaHost($("ollamaLanHost").value);
 }
 
 function ollamaChatUrl() {
-  return `${ollamaBaseUrl()}/api/chat`;
+  const base = ollamaBaseUrl();
+  if (!base) throw new Error("请设置局域网 Ollama 主机。");
+  return `${base}/api/chat`;
 }
 
 function normalizeCloudBase(value, provider = "openai") {
@@ -909,7 +1099,7 @@ function selectedModelName() {
 }
 
 function aiEndpointLabel() {
-  if (selectedAiProvider() === "ollama") return ollamaBaseUrl();
+  if (selectedAiProvider() === "ollama") return ollamaBaseUrl() || "未配置局域网主机";
   const provider = fieldValue("cloudProvider", "openai");
   return `${provider} @ ${normalizeCloudBase(fieldValue("cloudApiBase", ""), provider)}`;
 }
@@ -917,6 +1107,7 @@ function aiEndpointLabel() {
 function applyConfigToControls(config) {
   if (!config || state.controlsHydrated) return;
   state.controlsHydrated = true;
+  state.savedConfig = config;
   if (config.mode && $("mode")) $("mode").value = config.mode;
   if (config.num_predict && $("tokens")) $("tokens").value = String(config.num_predict);
   if (config.image_max_size !== undefined && $("imageSize")) $("imageSize").value = String(config.image_max_size);
@@ -924,18 +1115,19 @@ function applyConfigToControls(config) {
   if (config.homebox_username && $("homeboxUsername")) $("homeboxUsername").value = config.homebox_username;
   if (config.scale_baud && $("scaleBaud")) $("scaleBaud").value = String(config.scale_baud);
   setCameraControls(config);
-  applyLabelOptionState(config, true);
+  setChecked("printPetLabels", config.print_pet_labels ?? "1");
+  setChecked("writeRfidTags", config.write_rfid_tags ?? "1");
 
   const base = normalizeOllamaHost(config.ollama_url || "");
   const localBases = new Set(["http://127.0.0.1:11434", "http://localhost:11434"]);
-  const target = config.ai_target || (localBases.has(base) ? "local" : "lan");
+  const target = config.ai_target || (!base || localBases.has(base) ? "local" : "lan");
   const radio = document.querySelector(`input[name="ollamaTarget"][value="${target}"]`);
   if (radio) radio.checked = true;
   if (target === "lan" && $("ollamaLanHost")) $("ollamaLanHost").value = base;
   if ($("cloudProvider")) $("cloudProvider").value = config.cloud_provider || "openai";
   if ($("cloudApiBase")) $("cloudApiBase").value = config.ai_api_base || defaultCloudBase(fieldValue("cloudProvider", "openai"));
   if ($("cloudApiKey")) {
-    $("cloudApiKey").placeholder = config.ai_has_api_key ? "已保存，留空则继续使用" : "只保存在当前运行进程中";
+    $("cloudApiKey").placeholder = config.ai_has_api_key ? "已配置，留空则继续使用" : "新密钥仅在服务运行期间使用";
   }
   if ($("modelManual")) $("modelManual").value = config.ollama_model || "gemma3:4b";
   updateOllamaControls(false);
@@ -965,6 +1157,11 @@ async function refreshModels(preferred = null) {
   const endpointKey = `${provider}:${endpoint}`;
   state.modelEndpoint = endpointKey;
   const modelSelect = $("model");
+  if (!endpoint) {
+    state.selectedOllama = { connected: false, error: "请填写局域网主机" };
+    modelSelect.disabled = false;
+    return;
+  }
   const previous = preferred || selectedModelName();
   modelSelect.disabled = true;
   try {
@@ -986,6 +1183,7 @@ async function refreshModels(preferred = null) {
       setChip("chip-ollama", false, false, "AI");
     }
   } catch (err) {
+    if (state.modelEndpoint !== endpointKey) return;
     state.selectedOllama = { connected: false, models: [], ps: "", error: String(err) };
     appendLog(`模型列表读取失败: ${err}`);
     setModelOptions([previous || "gemma3:4b"], previous);
@@ -1008,37 +1206,22 @@ function updateOllamaControls(save = true) {
     $("cloudApiBase").value = defaultCloudBase(fieldValue("cloudProvider", "openai"));
   }
   refreshModels();
-  if (save) scheduleSaveRuntimeConfig();
+  if (save && (!lan || ollamaBaseUrl())) scheduleSaveRuntimeConfig();
 }
 
 function modePayload(extra = {}) {
+  // Echo the exact endpoint strings acknowledged by the server. Client URL
+  // normalization can change aliases and default ports on a round trip.
+  const config = state.savedConfig;
+  if (selectedOllamaTarget() === "lan" && !ollamaBaseUrl()) throw new Error("请先设置局域网主机。");
   return {
-    mode: $("mode").value,
-    homebox_url: fieldValue("homeboxConfigUrl", ""),
-    homebox_username: fieldValue("homeboxUsername", ""),
-    homebox_password: fieldValue("homeboxPassword", ""),
-    homebox_token: fieldValue("homeboxToken", ""),
-    ai_target: selectedOllamaTarget(),
-    cloud_provider: fieldValue("cloudProvider", "openai"),
-    ai_api_base: normalizeCloudBase(fieldValue("cloudApiBase", ""), fieldValue("cloudProvider", "openai")),
-    ai_api_key: fieldValue("cloudApiKey", ""),
-    ollama_url: ollamaChatUrl(),
+    mode: fieldValue("mode", "auto"),
     model: selectedModelName(),
-    num_predict: Number($("tokens").value),
-    image_max_size: Number($("imageSize").value),
-    scale_port: fieldValue("scalePort", "auto"),
-    scale_baud: Number(fieldValue("scaleBaud", "9600")),
-    rfid_port: fieldValue("rfidPort", ""),
-    aux_camera_enabled: fieldChecked("auxCameraEnabled", true),
-    aux_camera_index: fieldValue("auxCameraIndex", "0"),
-    aux_camera_backend: fieldValue("auxCameraBackend", "dshow"),
-    aux_camera_width: Number(fieldValue("auxCameraWidth", "1280")),
-    aux_camera_height: Number(fieldValue("auxCameraHeight", "720")),
-    aux_camera_center_crop: fieldNumber("auxCameraCenterCrop", 1),
-    aux_camera_auto_exposure: fieldChecked("auxCameraAutoExposure", true),
-    aux_camera_warmup_seconds: Number(fieldValue("auxCameraWarmup", "1.2")),
-    print_pet_labels: fieldChecked("printPetLabels", true),
-    write_rfid_tags: fieldChecked("writeRfidTags", true),
+    homebox_url: config.homebox_url,
+    ai_target: selectedOllamaTarget(),
+    ollama_url: config.ollama_url,
+    cloud_provider: config.cloud_provider,
+    ai_api_base: config.ai_api_base,
     ...extra,
   };
 }
@@ -1075,21 +1258,42 @@ function runtimeConfigPayload() {
 }
 
 function scheduleSaveRuntimeConfig() {
+  pendingConfig = true;
   clearTimeout(configSaveTimer);
   configSaveTimer = setTimeout(saveRuntimeConfig, 250);
 }
 
-async function saveRuntimeConfig() {
-  try {
-    const shouldReloadHomebox = state.homeboxConfigDirty || homeboxOptionsKey() !== state.homeboxOptionsKey;
-    const data = await post("/api/config", runtimeConfigPayload());
-    if (data.ok && shouldReloadHomebox) {
-      state.homeboxConfigDirty = false;
-      loadHomeboxOptions(true);
+function configReady() {
+  return pendingConfig ? saveRuntimeConfig() : configSave;
+}
+
+function saveRuntimeConfig() {
+  clearTimeout(configSaveTimer);
+  pendingConfig = false;
+  const generation = state.optionsRequest;
+  configSave = configSave.then(async () => {
+    try {
+      const data = await post("/api/config", runtimeConfigPayload());
+      if (!data.ok) throw new Error(data.message || "配置未应用");
+      state.savedConfig = data.config || state.savedConfig;
+      if (generation === state.optionsRequest &&
+          (state.homeboxConfigDirty || homeboxOptionsKey() !== state.homeboxOptionsKey)) {
+        state.homeboxConfigDirty = false;
+        await loadHomeboxOptions(true);
+      }
+      return true;
+    } catch (err) {
+      appendLog("配置保存失败 · " + err);
+      return false;
     }
-  } catch (err) {
-    appendLog(`配置保存失败: ${err}`);
-  }
+  });
+  return configSave;
+}
+
+async function readerRequest(path, signal) {
+  if (!await configReady()) throw new Error("请先保存 RFID 串口配置。");
+  if (signal?.aborted) return { ok: false };
+  return post(path, {}, signal);
 }
 
 function setActiveModule(module) {
@@ -1118,15 +1322,26 @@ function itemSubtitle(item) {
 }
 
 function canonicalRfidText(value) {
-  let text = String(value || "").trim().toUpperCase();
-  if (!text) return "";
-  text = text.replace(/^ORB[-_\s]*/i, "");
-  return text.replace(/[^A-Z0-9]/g, "");
+  const text = String(value || "").trim();
+  const formal = text.match(/^(?:ORB-)?(\d{10})$/i);
+  if (formal) return formal[1];
+  const native = text.match(/^(\d{3})-(\d{7})$/);
+  return native ? native[1] + native[2] : "";
+}
+
+function pendingCode(pending) {
+  const item = pending?.committed_item;
+  if (!item?.id) return "";
+  const code = canonicalRfidText(item.assetId || item.asset_id);
+  if (item.asset_id && canonicalRfidText(item.asset_id) !== code) return "";
+  const editable = pending.editable?.asset_code;
+  if (canonicalRfidText(editable) !== code) return "";
+  return code;
 }
 
 function asciiFromHex(value) {
-  const hex = String(value || "").replace(/[^0-9A-Fa-f]/g, "");
-  if (!hex || hex.length % 2) return "";
+  const hex = String(value || "").trim();
+  if (!/^[0-9A-Fa-f]+$/.test(hex) || hex.length % 2) return "";
   try {
     let out = "";
     for (let i = 0; i < hex.length; i += 2) {
@@ -1141,33 +1356,36 @@ function asciiFromHex(value) {
 }
 
 function itemRfidCandidates(item) {
-  return [
-    item?.rfid_code,
-    item?.code,
-    item?.assetId,
-    item?.asset_id,
-    item?.id,
-  ].map(canonicalRfidText).filter(Boolean);
-}
-
-function tagRfidCandidates(tag) {
-  const decoded = asciiFromHex(tag?.epc);
-  return [
-    tag?.epc_ascii,
-    decoded,
-    tag?.item?.rfid_code,
-    tag?.item?.code,
-    tag?.item?.assetId,
-    tag?.item?.asset_id,
-    tag?.item?.id,
-  ].map(canonicalRfidText).filter(Boolean);
+  if (item?.binding_status && item.binding_status !== "matched") return [];
+  return [item?.rfid_code, item?.code, item?.assetId, item?.asset_id].map(canonicalRfidText).filter(Boolean);
 }
 
 function tagMatchesItem(tag, item) {
   if (!tag || !item) return false;
-  if (tag.item?.id && item.id && String(tag.item.id) === String(item.id)) return true;
-  const wanted = new Set(itemRfidCandidates(item));
-  return tagRfidCandidates(tag).some((candidate) => wanted.has(candidate));
+  const epc = canonicalRfidText(tag.epc ? asciiFromHex(tag.epc) : tag.epc_ascii);
+  return !!epc && itemRfidCandidates(item).includes(epc);
+}
+
+const inventoryStatusText = {
+  matched: "已匹配",
+  duplicate: "重复编码，需核对",
+  unregistered: "未登记",
+  partial: "库存未查全",
+  unavailable: "库存不可用",
+  invalid: "编码不符合规则",
+};
+
+function showInventoryStatus(inventory) {
+  const status = $("inventoryStatus");
+  status.hidden = !inventory;
+  if (!inventory) return;
+  const seen = inventory.last_success_ms ? fmtTime(inventory.last_success_ms) : "暂无";
+  status.textContent = [
+    inventory.state === "complete" ? "库存已查全" : inventoryStatusText[inventory.state] || "状态未知",
+    "已查 " + (inventory.count ?? 0) + " / " + (inventory.total ?? "未知"),
+    "上次同步成功 " + seen,
+    inventory.error,
+  ].filter(Boolean).join(" · ");
 }
 
 function findTrackedTag(rows, item) {
@@ -1190,6 +1408,7 @@ function updateFindTrackButton() {
 }
 
 function clearFindDetail(message = "选择一个物品查看位置、标签和识别信息") {
+  cancelFindRequest("detail");
   stopFindRfidTracking(false);
   state.findSelected = null;
   state.findSelectedItem = null;
@@ -1230,7 +1449,7 @@ function setFindTab(source, selectFirst = false) {
   const rows = tab === "rfid" ? state.findRfidRows : state.findDbRows;
   if (rows.length) {
     selectFindRow(tab, 0);
-  } else if (!state.findSelected || state.findSelected.source === tab) {
+  } else {
     clearFindDetail(tab === "rfid" ? "尚未盘点 RFID 标签" : "没有选中的 Homebox 物品");
   }
 }
@@ -1249,7 +1468,7 @@ function renderFindList(targetId, rows, source, emptyText) {
         const epcText = row.epc_ascii || row.epc || "--";
         return `
           <button class="find-item" data-find-source="${source}" data-find-index="${index}">
-            <strong>未匹配 RFID 标签</strong>
+            <strong>${escapeHtml(inventoryStatusText[row.status] || "匹配状态未知")}</strong>
             <span>${escapeHtml(epcText)}</span>
             <small>RSSI ${escapeHtml(rssi)} · 天线 ${escapeHtml(row.antenna ?? "--")}</small>
           </button>
@@ -1274,8 +1493,8 @@ function renderFindDbResults(rows, message = "", emptyText = "没有 Homebox 结
   $("findCount").textContent = message || `${state.findDbRows.length} 项`;
   renderFindList("findResults", state.findDbRows, "db", emptyText);
   if (state.findDbRows.length) {
-    window.setTimeout(() => selectFindRow("db", 0), 0);
-  } else if (!state.findSelected || state.findSelected.source === "db") {
+    selectFindRow("db", 0);
+  } else {
     clearFindDetail("没有选中的 Homebox 物品");
   }
 }
@@ -1286,39 +1505,49 @@ function renderFindRfidResults(rows, message = "", emptyText = "未读到 RFID �
   $("findRfidCount").textContent = message || `${state.findRfidRows.length} 个标签`;
   renderFindList("findRfidResults", state.findRfidRows, "rfid", emptyText);
   if (selectFirst && state.findRfidRows.length) {
-    window.setTimeout(() => selectFindRow("rfid", 0), 0);
-  } else if (selectFirst && !state.findSelected) {
+    selectFindRow("rfid", 0);
+  } else if (selectFirst) {
     clearFindDetail();
   }
 }
 
 async function selectFindRow(source, index) {
-  if (state.findTracking) stopFindRfidTracking(false);
+  clearFindDetail("正在读取详情…");
   const normalizedSource = source === "rfid" ? "rfid" : "db";
   const rows = normalizedSource === "rfid" ? state.findRfidRows : state.findDbRows;
   const row = rows[index];
-  state.findSelected = { source: normalizedSource, index };
+  if (!row) return;
+  const item = normalizedSource === "rfid" ? row.item : row;
+  const selection = { source: normalizedSource, index, itemId: item?.id };
+  state.findSelected = selection;
   document.querySelectorAll(".find-item").forEach((button) => {
     button.classList.toggle(
       "active",
       button.dataset.findSource === normalizedSource && Number(button.dataset.findIndex) === index,
     );
   });
-  if (!row) return;
-  const item = normalizedSource === "rfid" ? row.item : row;
   if (!item) {
     renderFindRfidOnly(row);
     return;
   }
-  let detail = item;
-  if (item.id) {
-    const selectedKey = `${normalizedSource}:${index}`;
-    const data = await post("/api/find/item", { id: item.id });
-    if (!state.findSelected || `${state.findSelected.source}:${state.findSelected.index}` !== selectedKey) return;
-    if (data.ok && data.item) detail = data.item;
-    else appendLog(data.message || "物品详情读取失败");
+  const tag = normalizedSource === "rfid" ? row : null;
+  if (!item.id) return renderFindDetail(item, tag);
+  const request = beginFindRequest("detail");
+  try {
+    const data = await post("/api/find/item", { id: item.id }, request.signal);
+    if (request.signal.aborted || state.findSelected !== selection) return;
+    if (!data.ok || data.item?.id !== selection.itemId ||
+        (item.instance_id && item.instance_id !== data.item?.instance_id)) {
+      throw new Error(data.message || "物品详情不可用");
+    }
+    renderFindDetail(data.item, tag);
+  } catch (err) {
+    if (request.signal.aborted || state.findSelected !== selection) return;
+    appendLog(String(err));
+    renderFindDetail({ ...item, binding_status: "unavailable" }, tag, "详情暂时不可用，当前显示上次查询的摘要，已停用追踪。");
+  } finally {
+    if (findRequests.get("detail") === request) findRequests.delete("detail");
   }
-  renderFindDetail(detail, normalizedSource === "rfid" ? row : null);
 }
 
 function updateFindTrackDisplay(tag = null, statusText = null) {
@@ -1327,44 +1556,52 @@ function updateFindTrackDisplay(tag = null, statusText = null) {
   setText("findTrackState", stateText);
   setText("findTrackSignal", signalText);
   setText("findTrackUpdated", state.findTrackUpdatedAt ? fmtTime(state.findTrackUpdatedAt) : "--");
+  setText("findTrackSeen", state.findTrackSeenAt ? fmtTime(state.findTrackSeenAt) : "尚未读到");
 }
 
 function stopFindRfidTracking(updateDisplay = true) {
+  cancelFindRequest("tracking");
   if (state.findTrackTimer) {
     window.clearInterval(state.findTrackTimer);
     state.findTrackTimer = null;
   }
   state.findTracking = false;
-  state.findTrackBusy = false;
   state.findTrackTarget = null;
   state.findTrackLastTag = null;
   state.findTrackUpdatedAt = null;
+  state.findTrackSeenAt = null;
   updateFindTrackButton();
   if (updateDisplay) updateFindTrackDisplay(null, "未开启");
 }
 
 async function tickFindRfidTracking() {
-  if (!state.findTracking || state.findTrackBusy) return;
+  if (!state.findTracking || findRequests.has("tracking")) return;
   const item = state.findSelectedItem;
   if (!item || !itemRfidCandidates(item).length) {
     stopFindRfidTracking();
     return;
   }
-  state.findTrackBusy = true;
+  const request = beginFindRequest("tracking");
+  const isCurrent = () => findRequests.get("tracking") === request &&
+    state.findTracking && item.id === state.findSelectedItem?.id && state.findTrackTarget?.id === item.id;
   try {
-    const data = await post("/api/find/rfid", runtimeConfigPayload());
+    const data = await readerRequest("/api/rfid/inventory", request.signal);
+    if (!isCurrent()) return;
+    if (!data.ok) throw new Error(data.message || "读头不可用");
     const rows = data.tags || [];
-    renderFindRfidResults(rows, data.message || "", "未读到 RFID 标签", false, false);
-    const tag = findTrackedTag(state.findRfidRows, item);
+    const tag = findTrackedTag(rows, item);
     state.findTrackLastTag = tag;
     state.findTrackUpdatedAt = Date.now();
+    if (tag) state.findTrackSeenAt = state.findTrackUpdatedAt;
     updateFindTrackDisplay(tag, tag ? "读到目标标签" : "未读到目标标签");
   } catch (err) {
+    if (!isCurrent()) return;
     state.findTrackUpdatedAt = Date.now();
-    updateFindTrackDisplay(null, "搜索失败");
+    state.findTrackLastTag = null;
+    updateFindTrackDisplay(null, "读头或连接异常");
     appendLog(`RFID 搜索失败: ${err}`);
   } finally {
-    state.findTrackBusy = false;
+    if (findRequests.get("tracking") === request) findRequests.delete("tracking");
   }
 }
 
@@ -1375,6 +1612,7 @@ function startFindRfidTracking() {
     updateFindTrackButton();
     return;
   }
+  cancelFindRequest("scan");
   state.findTracking = true;
   state.findTrackTarget = {
     id: item.id || "",
@@ -1404,7 +1642,7 @@ function renderFindRfidOnly(tag) {
   $("findOpenHomebox").disabled = true;
   $("findDetail").innerHTML = `
     <div class="detail-title">
-      <h3>未匹配 RFID 标签</h3>
+      <h3>${escapeHtml(inventoryStatusText[tag.status] || "匹配状态未知")}</h3>
       <span class="detail-code">${escapeHtml(tag.epc_ascii || tag.epc || "--")}</span>
     </div>
     <div class="detail-grid">
@@ -1416,9 +1654,12 @@ function renderFindRfidOnly(tag) {
   updateFindTrackButton();
 }
 
-function renderFindDetail(item, rfidTag = null) {
+function renderFindDetail(item, rfidTag = null, warning = "") {
+  if (!warning && item.binding_status && item.binding_status !== "matched") {
+    warning = item.binding_status === "duplicate" ? "多件物品使用同一编号，已停用追踪。" : "未能核实唯一的 RFID 编号，已停用追踪。";
+  }
   state.findSelectedItem = item;
-  state.findSelectedUrl = item.url || "";
+  state.findSelectedUrl = /^https?:\/\//i.test(item.url || "") ? item.url : "";
   $("findOpenHomebox").disabled = !state.findSelectedUrl;
   updateFindTrackButton();
   const tags = (item.tags || []).map((tag) => `<span class="tag-pill">${escapeHtml(tag)}</span>`).join("");
@@ -1434,6 +1675,7 @@ function renderFindDetail(item, rfidTag = null) {
   const trackStatus = state.findTracking ? formatRfidSeen(trackingTag) : "点击搜索 RFID 后持续刷新";
   const trackUpdated = state.findTracking && state.findTrackUpdatedAt ? fmtTime(state.findTrackUpdatedAt) : "--";
   $("findDetail").innerHTML = `
+    ${warning ? `<div class="notice">${escapeHtml(warning)}</div>` : ""}
     <div class="detail-title">
       <h3>${escapeHtml(item.name || "未命名物品")}</h3>
       <span class="detail-code">${escapeHtml(item.code || item.rfid_code || item.id || "--")}</span>
@@ -1451,7 +1693,8 @@ function renderFindDetail(item, rfidTag = null) {
       <span>RFID 搜索</span><strong id="findTrackState">${escapeHtml(trackState)}</strong>
       <span>目标编号</span><strong>${escapeHtml(item.rfid_code || item.code || "--")}</strong>
       <span>信号强度</span><strong id="findTrackSignal">${escapeHtml(trackStatus)}</strong>
-      <span>更新时间</span><strong id="findTrackUpdated">${escapeHtml(trackUpdated)}</strong>
+      <span>最近盘点</span><strong id="findTrackUpdated">${escapeHtml(trackUpdated)}</strong>
+      <span>最后读到</span><strong id="findTrackSeen">尚未读到</strong>
     </div>
     <div>
       <span class="label">标签</span>
@@ -1465,19 +1708,52 @@ function renderFindDetail(item, rfidTag = null) {
 }
 
 async function runFindSearch() {
+  const request = beginFindRequest("search");
+  cancelFindRequest("scan");
+  clearFindDetail("正在搜索库存…");
+  setFindTab("db");
   const query = fieldValue("findQuery", "").trim();
   const limit = fieldNumber("findLimit", 50);
   $("findCount").textContent = "搜索中...";
-  const data = await post("/api/find/search", { q: query, limit });
-  appendLog(data.message || (data.ok ? "找物搜索完成" : "找物搜索失败"));
-  renderFindDbResults(data.items || [], data.message || "");
+  state.findDbRows = [];
+  renderFindList("findResults", [], "db", "正在搜索库存…");
+  try {
+    if (!await configReady()) throw new Error("请先保存 Homebox 配置。");
+    if (request.signal.aborted) return;
+    const data = await post("/api/find/search", { q: query, limit }, request.signal);
+    if (request.signal.aborted) return;
+    if (!data.ok) throw new Error(data.message || "库存不可用");
+    renderFindDbResults(data.items || [], data.message || "");
+  } catch (err) {
+    if (request.signal.aborted) return;
+    renderFindDbResults([], "查询失败", String(err));
+    state.findDbLoaded = false;
+  } finally {
+    if (findRequests.get("search") === request) findRequests.delete("search");
+  }
 }
 
 async function runFindRfidScan() {
+  const request = beginFindRequest("scan");
+  cancelFindRequest("search");
+  clearFindDetail("正在盘点…");
+  setFindTab("rfid");
   $("findRfidCount").textContent = "盘点中...";
-  const data = await post("/api/find/rfid", runtimeConfigPayload());
-  appendLog(data.message || (data.ok ? "RFID 找物完成" : "RFID 找物失败"));
-  renderFindRfidResults(data.tags || [], data.message || "");
+  state.findRfidRows = [];
+  showInventoryStatus(null);
+  renderFindList("findRfidResults", [], "rfid", "正在盘点…");
+  try {
+    const data = await readerRequest("/api/find/rfid", request.signal);
+    if (request.signal.aborted) return;
+    showInventoryStatus(data.inventory);
+    if (!data.ok && !data.tags?.length) throw new Error(data.message || "读头不可用");
+    renderFindRfidResults(data.tags || [], data.message || "");
+  } catch (err) {
+    if (request.signal.aborted) return;
+    renderFindRfidResults([], "盘点失败", String(err));
+  } finally {
+    if (findRequests.get("scan") === request) findRequests.delete("scan");
+  }
 }
 
 function logImageUrl(nameOrPath) {
@@ -1497,77 +1773,136 @@ function renderLabelPreview(preview) {
     setText("labelPreviewUrl", "--");
     return;
   }
-  state.labelPreview = preview;
   panel.hidden = false;
   const human = logImageUrl(preview.human_preview_name || preview.human_preview);
   const code = logImageUrl(preview.code_preview_name || preview.code_preview);
   if (human) $("humanLabelPreview").src = human;
+  else $("humanLabelPreview").removeAttribute("src");
   if (code) $("codeLabelPreview").src = code;
+  else $("codeLabelPreview").removeAttribute("src");
   const payload = preview.rfid_payload || {};
-  setText("labelPreviewTitle", preview.code ? `${preview.code} · 打印预览` : "最终物理打印效果");
+  setText("labelPreviewTitle", preview.code ? `${preview.code} · 打印预览` : "打印预览");
   setText("labelPreviewEpc", payload.epc_code || payload.epc_hex_candidate || "--");
   setText("labelPreviewUrl", payload.url || "--");
 }
 
-async function fetchLabelPreview() {
-  const data = await post("/api/label_preview");
-  appendLog(data.message || (data.ok ? "标签预览已生成" : "标签预览失败"));
-  if (!data.ok || !data.preview) return null;
+async function fetchLabelPreview(pending) {
+  if (!pendingCode(pending)) throw new Error("请先核对入库物品的正式资产编号。");
+  const data = await submitTask("/api/label_preview", {}, pending);
+  if (!data?.ok || !data.preview) return null;
   renderLabelPreview(data.preview);
   return data.preview;
 }
 
+function nullableMeasurement(id, label, allowZero = false) {
+  const field = $(id);
+  if (field.validity?.badInput) throw new Error(label + "必须是数字。");
+  if (field.value === "") return null;
+  const value = Number(field.value);
+  if (!Number.isFinite(value) || value < 0 || (!allowZero && !value)) {
+    throw new Error(label + (allowZero ? "不能为负数。" : "应大于零。"));
+  }
+  return value;
+}
+
 function collectPendingFields() {
-  return {
+  const fields = {
     name: $("fieldName").value.trim(),
     category: $("fieldCategory").value.trim(),
     manufacturer: $("fieldManufacturer").value.trim(),
     model: $("fieldModel").value.trim(),
-    quantity: Number($("fieldQuantity").value || 1),
-    weight_g: $("fieldWeight").value === "" ? null : Number($("fieldWeight").value),
-    size: $("fieldSize").value.trim(),
+    quantity: Number($("fieldQuantity").value),
+    weight_g: nullableMeasurement("fieldWeight", "重量", true),
+    width_mm: nullableMeasurement("fieldWidth", "宽度"),
+    height_mm: nullableMeasurement("fieldHeight", "高度"),
     asset_code: $("fieldAssetCode").value.trim(),
     tags: $("fieldTags").value.trim(),
+    confirmed_new_tags: [],
     suggested_location: $("fieldLocation").value.trim(),
+    location_id: state.locationId,
+    instance_id: state.locationInstance || state.instanceId,
     description: $("fieldDescription").value.trim(),
     reasoning: $("fieldReasoning").value.trim(),
   };
+  if (fields.asset_code && !canonicalRfidText(fields.asset_code)) throw new Error("请使用十位资产编号，或留空自动分配。");
+  if (!Number.isInteger(fields.quantity) || fields.quantity < 1) throw new Error("数量应为正整数。");
+  if ((fields.width_mm === null) !== (fields.height_mm === null)) throw new Error("请同时填写宽度和高度，或同时留空。");
+  return fields;
 }
 
-function renderRfidConfirm(data) {
-  const payload = data?.target_payload || {};
-  $("rfidTargetCode").textContent = payload.epc_code || payload.code || "--";
-  const tags = data?.tags || [];
-  const defaultEpc = data?.default_epc || tags[0]?.epc || "";
-  const list = $("rfidTagList");
-  if (!tags.length) {
-    list.innerHTML = `<div class="rfid-empty">没有读到 RFID 标签</div>`;
+async function commitPending(pending) {
+  if (!pending || state.hasCommitted) return;
+  if (pending.commit_operation) {
+    if (confirm("继续处理「" + pending.editable.name + "」的原入库操作？")) {
+      await submitTask("/api/commit", {}, pending);
+    }
     return;
   }
-  list.innerHTML = tags
-    .map((tag, index) => {
-      const epc = tag.epc || "";
-      const checked = epc === defaultEpc || (!defaultEpc && index === 0);
-      const ascii = tag.epc_ascii ? `ASCII: ${escapeHtml(tag.epc_ascii)}` : "ASCII: --";
-      const rssi = tag.rssi_dbm === null || tag.rssi_dbm === undefined ? "--" : `${tag.rssi_dbm} dBm`;
-      return `
-        <label class="rfid-choice ${checked ? "selected" : ""}">
-          <input type="radio" name="rfidTarget" value="${escapeHtml(epc)}" ${checked ? "checked" : ""}>
-          <span>
-            <strong>${escapeHtml(epc)}</strong>
-            <span>${ascii} · Ant ${escapeHtml(tag.antenna ?? "--")}</span>
-          </span>
-          <span class="rfid-rssi">${escapeHtml(rssi)}</span>
-        </label>
-      `;
-    })
-    .join("");
-  document.querySelectorAll(".rfid-choice input").forEach((input) => {
-    input.addEventListener("change", () => {
-      document.querySelectorAll(".rfid-choice").forEach((row) => row.classList.remove("selected"));
-      input.closest(".rfid-choice")?.classList.add("selected");
-    });
-  });
+  const fields = collectPendingFields();
+  if (!fields.name) throw new Error("请先填写物品名称。");
+  if (!state.instanceId || state.homeboxConfigDirty || state.homeboxOptionsKey !== homeboxOptionsKey()) {
+    throw new Error("Homebox 位置与标签尚未核实，请在 Homebox 面板刷新后再入库。");
+  }
+  resolveLocation(fields);
+  const known = new Set(state.homeboxTags.map((row) => row.name || row));
+  const tags = fields.tags.split(/[,，、/;；\n]+/).map((v) => v.trim()).filter(Boolean);
+  const newTags = [...new Set(tags.filter((name) => !known.has(name)))];
+  if (newTags.length) {
+    if (!confirm("确认在 Homebox 新增以下标签？\n" + newTags.join("、") + "\n取消后可先编辑标签。")) return;
+    fields.confirmed_new_tags = newTags;
+  }
+  const summary = [fields.name, fields.suggested_location || "未指定位置", fields.asset_code || "自动编号"];
+  if (!confirm("确认写入 Homebox？\n" + summary.join(" · "))) return;
+  const result = await submitTask("/api/commit", fields, pending);
+  if (result?.ok && (fields.create_missing_location || newTags.length)) await loadHomeboxOptions(true);
+}
+
+function labelOutcome(pending) {
+  const label = pending.label_result || {};
+  const rfid = pending.rfid_result || {};
+  const status = rfid.verified ? "回读通过" : rfid.written || rfid.error ? "待复核" : "未验证";
+  return [
+    alreadyQueued(pending, "human") ? "人读已排队" : "人读未排队",
+    alreadyQueued(pending, "code") ? "编码已排队" : "编码未排队",
+    "RFID " + status, label.error, rfid.error,
+  ].filter(Boolean).join(" · ");
+}
+
+function alreadyQueued(pending, step) {
+  const steps = pending.label_steps;
+  return pending.label_result?.[step + "_queued"] ||
+    (steps?.asset_code === pendingCode(pending) && steps?.[step]?.status === "queued");
+}
+
+function showConfirmedItem(id, pending) {
+  const image = logImageUrl(pending.image_name || pending.source_image_name);
+  const thumb = image ? '<img alt="待写签物品" src="' + escapeHtml(image) + '">' : "无照片";
+  $(id).innerHTML = thumb + "<div><strong>" + escapeHtml(pending.editable?.name || "未命名") +
+    "</strong><br>资产编号 " + escapeHtml(pendingCode(pending)) + "</div>";
+}
+
+function renderRfidConfirm(data, code) {
+  const payload = data?.target_payload || {};
+  const tags = data?.tags || [];
+  const next = String(payload.epc_hex_candidate || "").toUpperCase();
+  const prior = String(tags[0]?.epc || "").toUpperCase();
+  const list = $("rfidTagList");
+  $("rfidTargetCode").textContent = next || "未获取";
+  if (!data.ok) {
+    list.textContent = data.message || "盘点失败，请检查读头后重试。";
+  } else if (!data.port || payload.epc_code !== code || asciiFromHex(next) !== code) {
+    list.textContent = "读头、物品或拟写 EPC 与当前记录不符，请取消并核对。";
+  } else if (tags.length !== 1) {
+    list.textContent = tags.length ? "发现多个 EPC，请移走其他标签后重新盘点。" : "未发现标签，请重新盘点。";
+  } else if (!/^(?:[0-9A-F]{2})+$/.test(prior)) {
+    list.textContent = "原 EPC 无效，请重新盘点。";
+  } else {
+    const verify = prior === next;
+    list.textContent = "原 EPC · " + prior + " · " + data.port + (verify ? " · 已是目标编码，本次仅补验 RFID" : "");
+    $("rfidConfirmWrite").textContent = verify ? "确认补验" : "确认写入";
+    return { rfid_target_epc: prior, rfid_new_epc: next, rfid_port: data.port };
+  }
+  return null;
 }
 
 function renderRfidProbePanel(data) {
@@ -1609,95 +1944,98 @@ function renderRfidProbePanel(data) {
   `;
 }
 
-function renderRfidReleasePanel(data) {
-  const panel = $("rfidProbePanel");
-  const killed = data?.killed || [];
-  const killedHtml = killed.length
-    ? `<div class="rfid-tag-list">${killed
-        .map((proc) => `
-          <div class="rfid-choice rfid-probe-row">
-            <span class="rfid-signal-dot"></span>
-            <span>
-              <strong>PID ${escapeHtml(proc.pid)}</strong>
-              <span>${escapeHtml(proc.name || "")}</span>
-            </span>
-          </div>
-        `)
-        .join("")}</div>`
-    : "";
-  panel.innerHTML = `
-    <div class="rfid-empty">${escapeHtml(data?.message || "串口释放完成")}</div>
-    ${data?.before_error ? `<div class="rfid-empty">释放前: ${escapeHtml(data.before_error)}</div>` : ""}
-    ${data?.after_error ? `<div class="rfid-empty">释放后: ${escapeHtml(data.after_error)}</div>` : ""}
-    ${killedHtml}
-  `;
-}
-
-async function fetchRfidInventoryForConfirm() {
-  const data = await post("/api/rfid/inventory", runtimeConfigPayload());
-  appendLog(data.message || (data.ok ? "RFID 盘点完成" : "RFID 盘点失败"));
-  if (!data.ok) return null;
-  state.rfidInventory = data;
-  renderRfidConfirm(data);
-  return data;
-}
-
-function openRfidConfirm(data) {
-  renderRfidConfirm(data);
+function openRfidConfirm(pending) {
   const modal = $("rfidConfirmModal");
+  const write = $("rfidConfirmWrite");
+  const isolated = $("rfidIsolated");
+  const refresh = $("rfidConfirmRefresh");
+  let target = null;
+  showConfirmedItem("rfidItem", pending);
   modal.hidden = false;
   return new Promise((resolve) => {
     const finish = (value) => {
       modal.hidden = true;
-      $("rfidConfirmClose").onclick = null;
-      $("rfidConfirmWrite").onclick = null;
-      $("rfidConfirmRefresh").onclick = null;
+      state.closeDialog = null;
+      $("rfidConfirmClose").onclick = write.onclick = refresh.onclick = isolated.onchange = null;
       resolve(value);
     };
+    state.closeDialog = finish;
     $("rfidConfirmClose").onclick = () => finish(null);
-    $("rfidConfirmWrite").onclick = () => {
-      const checked = document.querySelector('input[name="rfidTarget"]:checked');
-      if (!checked?.value) {
-        appendLog("请先选择要写入的 RFID 标签");
-        return;
-      }
-      finish(checked.value);
+    isolated.onchange = () => { write.disabled = !isolated.checked || !target; };
+    write.onclick = () => {
+      if (target && isolated.checked && !state.stale) finish(target);
     };
-    $("rfidConfirmRefresh").onclick = async () => {
-      $("rfidConfirmRefresh").disabled = true;
+    refresh.onclick = async () => {
+      refresh.disabled = isolated.disabled = write.disabled = true;
+      isolated.checked = false;
+      target = null;
+      $("rfidTargetCode").textContent = "核对中…";
+      $("rfidTagList").textContent = "正在盘点…";
       try {
-        await fetchRfidInventoryForConfirm();
+        const data = await readerRequest("/api/rfid/inventory");
+        if (state.closeDialog !== finish) return;
+        target = renderRfidConfirm(data, pendingCode(pending));
+        isolated.disabled = !target;
+      } catch (err) {
+        if (state.closeDialog === finish) $("rfidTagList").textContent = "盘点失败，请重试。";
       } finally {
-        $("rfidConfirmRefresh").disabled = false;
+        if (state.closeDialog === finish) refresh.disabled = false;
       }
+    };
+    refresh.onclick();
+  });
+}
+
+function openLabelOptions(pending) {
+  const modal = $("labelOptionsModal");
+  const proceed = $("labelOptionsContinue");
+  const printDefaults = fieldChecked("printPetLabels");
+  setChecked("labelPrintPet", printDefaults && !alreadyQueued(pending, "human"));
+  setChecked("labelPrintCode", printDefaults && !alreadyQueued(pending, "code"));
+  setChecked("labelWriteRfid", fieldChecked("writeRfidTags") && !pending.rfid_result?.verified);
+  showConfirmedItem("labelItem", pending);
+  $("labelHistory").textContent = labelOutcome(pending) + "。重新勾选已排队的项目会再次打印。";
+  modal.hidden = false;
+  return new Promise((resolve) => {
+    const inputs = [$("labelPrintPet"), $("labelPrintCode"), $("labelWriteRfid")];
+    const update = () => { proceed.disabled = !inputs.some((input) => input.checked); };
+    inputs.forEach((input) => { input.onchange = update; });
+    update();
+    const finish = (value) => {
+      modal.hidden = true;
+      state.closeDialog = null;
+      $("labelOptionsClose").onclick = proceed.onclick = null;
+      inputs.forEach((input) => { input.onchange = null; });
+      resolve(value);
+    };
+    state.closeDialog = finish;
+    $("labelOptionsClose").onclick = () => finish(null);
+    proceed.onclick = () => {
+      if (proceed.disabled) return;
+      finish({
+        print_pet_labels: inputs[0].checked || inputs[1].checked,
+        print_human: inputs[0].checked,
+        print_code: inputs[1].checked,
+        write_rfid_tags: inputs[2].checked,
+      });
     };
   });
 }
 
-function openLabelOptions() {
-  const modal = $("labelOptionsModal");
-  if (!modal) return Promise.resolve({ printPet: petLabelEnabled(), writeRfid: rfidLabelEnabled() });
-  setChecked("labelPrintPet", true);
-  setChecked("labelWriteRfid", true);
-  modal.hidden = false;
-  return new Promise((resolve) => {
-    const finish = (value) => {
-      modal.hidden = true;
-      $("labelOptionsClose").onclick = null;
-      $("labelOptionsContinue").onclick = null;
-      resolve(value);
-    };
-    $("labelOptionsClose").onclick = () => finish(null);
-    $("labelOptionsContinue").onclick = () => {
-      const printPet = petLabelEnabled();
-      const writeRfid = rfidLabelEnabled();
-      if (!printPet && !writeRfid) {
-        appendLog("请至少选择 PET 标签或 RFID 标签。");
-        return;
-      }
-      finish({ printPet, writeRfid });
-    };
-  });
+async function writeLabels(pending) {
+  const code = pendingCode(pending);
+  if (!code) throw new Error("请先核对入库物品的正式资产编号。");
+  const options = await openLabelOptions(pending);
+  if (!options || state.stale) return;
+  if (options.print_pet_labels && !await fetchLabelPreview(pending)) return;
+  let target = {};
+  if (options.write_rfid_tags) {
+    target = await openRfidConfirm(pending);
+    if (!target || state.stale) return;
+  } else if (!confirm("确认打印「" + pending.editable.name + "」的 PET 标签？编号 " + code)) {
+    return;
+  }
+  await submitTask("/api/write_labels", { ...options, ...target, asset_code: code }, pending);
 }
 
 function attachHandlers() {
@@ -1712,49 +2050,44 @@ function attachHandlers() {
     el.addEventListener("change", updateOllamaControls);
   });
   $("cloudProvider").addEventListener("change", () => {
+    $("cloudApiKey").value = "";
     $("cloudApiBase").value = defaultCloudBase(fieldValue("cloudProvider", "openai"));
     updateOllamaControls();
   });
-  ["cloudApiBase", "cloudApiKey"].forEach((id) => {
+  $("cloudApiBase").addEventListener("input", () => { $("cloudApiKey").value = ""; });
+  ["cloudApiBase", "cloudApiKey", "ollamaLanHost"].forEach((id) => {
     $(id).addEventListener("change", () => {
       refreshModels();
       scheduleSaveRuntimeConfig();
     });
-    $(id).addEventListener("blur", () => {
-      refreshModels();
-      scheduleSaveRuntimeConfig();
-    });
-  });
-  $("ollamaLanHost").addEventListener("change", () => {
-    refreshModels();
-    scheduleSaveRuntimeConfig();
-  });
-  $("ollamaLanHost").addEventListener("blur", () => {
-    refreshModels();
-    scheduleSaveRuntimeConfig();
   });
   $("refreshModels").addEventListener("click", () => refreshModels());
-  $("refreshHomeboxOptions").addEventListener("click", () => loadHomeboxOptions(true));
-  $("labelPreviewRefresh").addEventListener("click", fetchLabelPreview);
+  $("refreshHomeboxOptions").addEventListener("click", () =>
+    state.homeboxConfigDirty ? saveRuntimeConfig() : loadHomeboxOptions(true));
   $("findSearch").addEventListener("click", runFindSearch);
   $("findRfidScan").addEventListener("click", runFindRfidScan);
   $("findClear").addEventListener("click", () => {
+    resetFindRequests();
     $("findQuery").value = "";
     state.findDbRows = [];
     state.findRfidRows = [];
     state.findDbLoaded = false;
     $("findCount").textContent = "--";
     $("findRfidCount").textContent = "未盘点";
+    showInventoryStatus(null);
     $("findResults").innerHTML = `<div class="empty-state">输入关键词搜索数据库</div>`;
     $("findRfidResults").innerHTML = `<div class="empty-state">点击扫 RFID 读取附近标签</div>`;
     setFindTab("db");
     clearFindDetail();
   });
   document.querySelectorAll("[data-find-tab]").forEach((button) => {
-    button.addEventListener("click", () => setFindTab(button.dataset.findTab || "db", true));
+    button.addEventListener("click", () => {
+      resetFindRequests();
+      setFindTab(button.dataset.findTab || "db", true);
+    });
   });
   $("findQuery").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") runFindSearch();
+    if (event.key === "Enter" && !event.isComposing) runFindSearch();
   });
   $("findResults").addEventListener("click", (event) => {
     const button = event.target.closest("[data-find-index]");
@@ -1797,170 +2130,111 @@ function attachHandlers() {
     $("modelManual").value = $("model").value;
     scheduleSaveRuntimeConfig();
   });
-  $("modelManual").addEventListener("blur", scheduleSaveRuntimeConfig);
-  [
-    ["printPetLabels", "labelPrintPet"],
-    ["writeRfidTags", "labelWriteRfid"],
-  ].forEach(([sourceId, targetId]) => {
-    const el = $(sourceId);
-    if (el) el.addEventListener("change", () => syncLabelOption(sourceId, targetId));
-  });
   ["homeboxConfigUrl", "homeboxUsername", "homeboxPassword", "homeboxToken"].forEach((id) => {
-    $(id).addEventListener("change", () => {
+    $(id).addEventListener("input", () => {
+      if (id === "homeboxConfigUrl") {
+        $("homeboxPassword").value = "";
+        $("homeboxToken").value = "";
+      }
+      state.optionsRequest++;
       state.homeboxConfigDirty = true;
-      scheduleSaveRuntimeConfig();
+      state.homeboxOptionsKey = "";
+      state.homeboxLocations = [];
+      state.homeboxTags = [];
+      syncEditorOptionControls();
     });
-    $(id).addEventListener("blur", () => {
-      state.homeboxConfigDirty = true;
-      scheduleSaveRuntimeConfig();
-    });
+    $(id).addEventListener("change", scheduleSaveRuntimeConfig);
   });
   $("fieldTagSelect").addEventListener("change", addSelectedHomeboxTag);
   $("fieldLocationSelect").addEventListener("change", applySelectedHomeboxLocation);
-  $("capture").addEventListener("click", () => post("/api/action", modePayload({ action: "capture" })));
-  $("identifySelection").addEventListener("click", async () => {
-    if (!state.lastImage) {
-      appendLog("请先拍照生成可框选图像。");
-      return;
+  $("fieldLocation").addEventListener("input", clearLocationId);
+
+  $("editor").addEventListener("input", () => {
+    if (canEdit()) state.dirty = true;
+  });
+  const mayReplace = () => !state.dirty ||
+    confirm("表单修改尚未存档。继续会丢失这些修改，取消后可以先点「存档」。仍要继续吗？");
+  $("reloadTask").addEventListener("click", () => {
+    if (!state.dirty || confirm("载入最新任务会丢失当前页面尚未存档的修改，确定继续吗？")) {
+      window.location.reload();
     }
+  });
+  const onAction = (id, action, needsConfig = true) =>
+    $(id).addEventListener("click", () => runIntake(action, needsConfig));
+  onAction("capture", () => {
+    if (mayReplace()) return submitTask("/api/action", modePayload({ action: "capture" }));
+  });
+  onAction("identifySelection", async (snapshot) => {
+    if (!state.imageReady || !state.task.capture_id) throw new Error("请先完成拍照。");
+    if (!mayReplace()) return;
     ensureDefaultSelection();
-    const data = await post(
-      "/api/action",
-      modePayload({
-        action: "identify_selection",
-        image_name: state.lastImage,
-        aux_image_name: state.lastAuxImage,
-        result_name: state.lastResult,
-        bbox: state.selection,
-        reexpose: true,
-      })
-    );
-    appendLog(data.message ? `识别任务: ${data.message}` : "已提交识别");
+    if (selectedOllamaTarget() === "cloud" && !confirm(
+      "向 " + aiEndpointLabel() + " 发送框选目标裁图、可用测量值与标签候选？不发送整图、辅助图和库位。"
+    )) return;
+    await submitTask("/api/action", modePayload({
+      ...guardFor(snapshot),
+      action: "identify_selection",
+      capture_id: state.task.capture_id,
+      bbox: clampSelection(state.selection),
+      reexpose: true,
+    }));
   });
   $("resetSelection").addEventListener("click", resetSelection);
-  $("labelPreviewButton").addEventListener("click", fetchLabelPreview);
+  onAction("labelPreviewButton", fetchLabelPreview);
+  onAction("labelPreviewRefresh", fetchLabelPreview);
   $("importRecord").addEventListener("click", () => $("recordFile").click());
-  $("recordFile").addEventListener("change", async (event) => {
+  $("recordFile").addEventListener("change", (event) => {
     const file = event.target.files?.[0];
+    event.target.value = "";
     if (!file) return;
-    try {
-      const text = await file.text();
-      const record = JSON.parse(text);
-      const data = await post("/api/import_intake_record", { record });
-      appendLog(data.message || (data.ok ? "入库记录已导入" : "入库记录导入失败"));
-      await refreshStatusNow();
-    } catch (err) {
-      appendLog(`入库记录导入失败: ${err}`);
-    } finally {
-      event.target.value = "";
-    }
-  });
-  $("scanWrite").addEventListener("click", async () => {
-    if (!state.hasPending) {
-      appendLog("请先点击“识别物品”，生成可编辑物品。");
-      return;
-    }
-    if (state.hasCommitted) {
-      appendLog("当前物品已经入库，可直接写标签。");
-      return;
-    }
-    if (!$("fieldName").value.trim()) {
-      appendLog("名称不能为空。");
-      return;
-    }
-    const fields = collectPendingFields();
-    const locationName = fields.suggested_location;
-    if (locationName && !homeboxLocationExistsExact(locationName)) {
-      const createLocation = confirm(`Homebox 里没有逐字匹配的位置：\n${locationName}\n\n是否先创建这个新位置，然后继续入库？`);
-      if (!createLocation) {
-        appendLog("已取消入库：请改为选择已有位置，或确认创建新位置。");
-        return;
+    return runIntake(async () => {
+      if (!mayReplace()) return;
+      if (/^orbit_scan_[a-zA-Z0-9_-]{1,100}\.json$/.test(file.name)) {
+        // The server uses its own capture manifest and checks all photo hashes.
+        await submitTask("/api/load_pending", { result_name: file.name });
+      } else {
+        const record = JSON.parse(await file.text());
+        await submitTask("/api/import_intake_record", { record });
       }
-      fields.create_missing_location = true;
-    }
-    if (!confirm("确认按当前表单写入 Homebox？")) return;
-    const data = await post("/api/commit", fields);
-    appendLog(data.message || (data.ok ? "入库完成" : "入库失败"));
-    if (data.task?.pending_item?.editable?.asset_code) {
-      $("fieldAssetCode").value = data.task.pending_item.editable.asset_code;
-    }
-    await refreshStatusNow();
+    }, false);
   });
-  $("labelWrite").addEventListener("click", async () => {
-    if (!state.hasCommitted) {
-      appendLog("请先入库，再写标签。");
-      return;
+  onAction("scanWrite", commitPending);
+  onAction("labelWrite", writeLabels);
+  onAction("savePending", (pending) => {
+    const editable = !state.hasCommitted && !pending.commit_operation ? collectPendingFields() : null;
+    return submitTask("/api/save_intake_record", editable ? { editable } : {}, pending);
+  }, false);
+  onAction("discardPending", (pending) => {
+    if (confirm("清除当前记录？未存档的表单修改将丢失。")) {
+      return submitTask("/api/discard_pending", {}, pending);
     }
-    const labelOptions = await openLabelOptions();
-    if (!labelOptions) return;
-    const { printPet, writeRfid } = labelOptions;
-    if (!printPet && !writeRfid) {
-      appendLog("请至少选择 PET 标签或 RFID 标签。");
-      return;
-    }
-    let configSave = null;
-    try {
-      configSave = await post("/api/config", {
-        ...runtimeConfigPayload(),
-        print_pet_labels: printPet,
-        write_rfid_tags: writeRfid,
-      });
-    } catch (err) {
-      appendLog(`写标签配置保存失败: ${err}`);
-      return;
-    }
-    if (configSave && configSave.ok === false) {
-      appendLog("写标签配置保存失败，已取消。");
-      return;
-    }
-    const preview = await fetchLabelPreview();
-    if (!preview) return;
-    let rfidTargetEpc = null;
-    if (writeRfid) {
-      const inventory = await fetchRfidInventoryForConfirm();
-      if (!inventory || !(inventory.tags || []).length) return;
-      rfidTargetEpc = await openRfidConfirm(inventory);
-      if (!rfidTargetEpc) {
-        appendLog("已取消 RFID 写入");
-        return;
-      }
-    } else if (printPet && !confirm("只打印 PET 标签？")) {
-      return;
-    }
-    const data = await post("/api/write_labels", {
-      print_pet_labels: printPet,
-      write_rfid_tags: writeRfid,
-      rfid_target_epc: rfidTargetEpc,
-    });
-    appendLog(data.message || (data.ok ? "写标签完成" : "写标签失败"));
-    if (data.result?.label) renderLabelPreview(data.result.label);
-  });
-  $("diagnose").addEventListener("click", () => post("/api/action", modePayload({ action: "diagnose" })));
-  $("restartOllama").addEventListener("click", () => post("/api/action", { action: "ollama_restart" }));
-  $("cancel").addEventListener("click", () => post("/api/cancel"));
+  }, false);
+  onAction("diagnose", () => submitTask("/api/action", modePayload({ action: "diagnose" })));
+  onAction("restartOllama", () => submitTask("/api/action", { action: "ollama_restart" }));
+  onAction("cancel", () => submitTask("/api/cancel", { task_id: state.task.id }), false);
   $("rfidProbe").addEventListener("click", async () => {
-    const data = await post("/api/rfid/inventory", runtimeConfigPayload());
+    const data = await readerRequest("/api/rfid/inventory").catch((err) => ({ ok: false, message: String(err) }));
     appendLog(data.message || (data.ok ? "RFID 探测完成" : "RFID 探测失败"));
     renderRfidProbePanel(data);
   });
   $("rfidRelease").addEventListener("click", async () => {
-    if (!confirm("只尝试结束 O.R.B.I.T. 自己启动的相关子进程来释放当前 RFID 串口，继续吗？")) return;
-    const data = await post("/api/rfid/release", runtimeConfigPayload());
-    appendLog(data.message || (data.ok ? "RFID 串口释放完成" : "RFID 串口释放失败"));
-    renderRfidReleasePanel(data);
+    const data = await readerRequest("/api/rfid/release").catch((err) => ({ ok: false, message: String(err) }));
+    $("rfidProbePanel").textContent = data.message || "串口占用检查结束";
   });
   $("cameraProbe").addEventListener("click", async () => {
-    const data = await post("/api/camera/probe", runtimeConfigPayload());
+    const img = $("cameraProbeImage");
+    img.hidden = true;
+    if (!await configReady()) return;
+    const data = await post("/api/camera/probe");
     appendLog(data.message || JSON.stringify(data));
-    if (data.image) showLogImage("auxPreview", "emptyAuxPreview", data.image, "lastAuxImage");
+    if (data.ok && data.image) {
+      img.src = logImageUrl(data.image);
+      img.hidden = false;
+    }
   });
   $("clearLogs").addEventListener("click", () => {
     state.lastLogs = "";
     $("logBox").textContent = "";
-  });
-  $("discardPending").addEventListener("click", async () => {
-    const data = await post("/api/discard_pending");
-    appendLog(data.message || "已丢弃");
   });
 }
 
@@ -1968,7 +2242,7 @@ async function pollFallback() {
   if (state.eventReady) return;
   try {
     const data = await fetch("/api/status", { cache: "no-store" }).then((r) => r.json());
-    render(data);
+    if (!state.eventReady) render(data);
   } catch (err) {
     appendLog(`状态刷新失败: ${err}`);
   }
@@ -1994,6 +2268,6 @@ attachHandlers();
 attachSelectionHandlers();
 setAppMode("intake");
 setEditorEnabled(false, true);
-updateOllamaControls(false);
+setBusy();
 connectEvents();
 pollFallback();

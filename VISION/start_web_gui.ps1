@@ -1,11 +1,9 @@
 $ErrorActionPreference = "Stop"
 
-$python = "$env:USERPROFILE\.conda\envs\orbit\python.exe"
-if (-not (Test-Path $python)) {
-    throw "orbit conda environment not found. Expected: $python"
-}
+. (Join-Path $PSScriptRoot "resolve_orbit_python.ps1")
+$python = Resolve-OrbitPython
 
-$hostName = if ($env:ORBIT_WEB_HOST) { $env:ORBIT_WEB_HOST } else { "0.0.0.0" }
+$hostName = if ($env:ORBIT_WEB_HOST) { $env:ORBIT_WEB_HOST } else { "127.0.0.1" }
 $port = if ($env:ORBIT_WEB_PORT) { $env:ORBIT_WEB_PORT } else { "8765" }
 $logDir = Join-Path $PSScriptRoot "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -13,7 +11,7 @@ $stdoutLog = Join-Path $logDir "web-gui.out.log"
 $stderrLog = Join-Path $logDir "web-gui.err.log"
 
 $localConfig = @{}
-$localConfigPath = Join-Path $PSScriptRoot "orbit_runtime.local.json"
+$localConfigPath = if ($env:ORBIT_CONFIG_FILE) { $env:ORBIT_CONFIG_FILE } else { Join-Path $PSScriptRoot "orbit_runtime.local.json" }
 if (Test-Path $localConfigPath) {
     try {
         $rawConfig = Get-Content -Raw -Encoding UTF8 $localConfigPath | ConvertFrom-Json
@@ -56,13 +54,8 @@ Set-OrbitEnvDefault "OLLAMA_NUM_PREDICT" "192" "num_predict"
 Set-OrbitEnvDefault "OLLAMA_TIMEOUT" "150" "ollama_timeout"
 Set-OrbitEnvDefault "OLLAMA_KEEP_ALIVE" "15m" "ollama_keep_alive"
 Set-OrbitEnvDefault "ORBIT_AI_TARGET" "local" "ai_target"
-Set-OrbitEnvDefault "ORBIT_CLOUD_PROVIDER" "openai" "cloud_provider"
-Set-OrbitEnvDefault "ORBIT_AI_API_BASE" "https://api.openai.com/v1" "ai_api_base"
-Set-OrbitEnvDefault "HOMEBOX_URL" "http://192.168.31.3:3100" "homebox_url"
-Set-OrbitEnvDefault "HOMEBOX_USERNAME" "" "homebox_username"
-Set-OrbitEnvDefault "HOMEBOX_PASSWORD" "" "homebox_password"
-Set-OrbitEnvDefault "HOMEBOX_TOKEN" "" "homebox_token"
-Set-OrbitEnvDefault "ORBIT_AI_API_KEY" "" "ai_api_key"
+# Resolve service endpoints and credentials together in web_gui.py.
+# Preloading a stored password here could bind it to an overridden address.
 Set-OrbitEnvDefault "ORBIT_SCAN_MODE" "auto" "mode"
 $env:ORBIT_SEGMENT_MAX_SIZE = if ($env:ORBIT_SEGMENT_MAX_SIZE) { $env:ORBIT_SEGMENT_MAX_SIZE } else { "960" }
 $env:ORBIT_EXPOSURE_RETRY = if ($env:ORBIT_EXPOSURE_RETRY) { $env:ORBIT_EXPOSURE_RETRY } else { "1" }

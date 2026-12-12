@@ -447,6 +447,14 @@ select {
   display: none;
 }
 
+.find-result-group[data-find-panel="rfid"] {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+#findRfidResults {
+  grid-row: 2;
+}
+
 .find-detail {
   min-width: 0;
   min-height: 0;
@@ -1247,6 +1255,56 @@ select:focus {
   color: #dce7e2;
 }
 
+.review-note,
+.evidence {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.55;
+  padding: 8px 12px;
+}
+
+.review-note {
+  color: var(--text);
+  background: var(--surface-2);
+  border-left: 3px solid var(--cyan);
+}
+
+#editorStatus,
+.rfid-target strong,
+#rfidTagList {
+  overflow-wrap: anywhere;
+}
+
+.editor-head > div {
+  flex: 1;
+}
+
+.confirm-item {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  overflow-wrap: anywhere;
+  margin-bottom: 10px;
+}
+
+.confirm-item img {
+  width: 88px;
+  height: 72px;
+  object-fit: contain;
+}
+
+#cameraProbeImage {
+  width: min(200px, 100%);
+}
+
+.modal-body > .check-field {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  align-items: center;
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -1262,6 +1320,7 @@ select:focus {
 }
 
 .modal-panel {
+  min-width: 0;
   width: min(760px, 100%);
   max-height: min(680px, calc(100vh - 36px));
   display: grid;
@@ -1299,7 +1358,7 @@ select:focus {
 
 .label-option-list {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 

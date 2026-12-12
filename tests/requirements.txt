@@ -1,0 +1,6 @@
+# Minimal headless dependencies for CI. Use environment.yml for the Windows workstation.
+numpy==2.2.6
+opencv-contrib-python-headless==4.12.0.88
+pillow>=10
+pyserial==3.5
+requests>=2.32
