@@ -14,6 +14,8 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
 function element(id) {
   return {
     id, value: "", style: {}, dataset: {}, options: [], textContent: "",
+    showModal() { this.open = true; },
+    close() { this.open = false; this.onclose?.(); },
     hidden: true, checked: false, disabled: false,
     classList: { toggle() {}, add() {}, remove() {} },
     removeAttribute(key) { delete this[key]; },
@@ -484,4 +486,104 @@ test("cancelled or superseded search cannot hijack the current results", async (
   await cancelled;
   assert.match($("findCount").textContent, /取消/);
   assert.equal(state.findDbRows.length, 0);
+});
+
+const access = {
+  ok: true, mode: "lan", can_edit: true, revision: "r1", client_ip: "127.0.0.1",
+  local_url: "http://127.0.0.1:8765", allowed_ips: [],
+  networks: [{ address: "192.0.2.2", cidr: "192.0.2.0/24", url: "http://192.0.2.2:8765" }],
+};
+
+test("access is read on demand; copy uses the exact server URL with a manual fallback", async () => {
+  const { app, $, requests, answers } = page();
+  assert.equal(requests.length, 0);
+  answers.push(access);
+  await $("accessOpen").onclick();
+  assert.equal(requests[0].url, "/api/access");
+  assert.equal(requests[0].body, undefined);
+  const [local, lan] = $("accessAddresses").options;
+  assert.equal(local.options[0].options[1].textContent, access.local_url);
+  assert.match(lan.options[0].options[0].textContent, /192\.0\.2\.0\/24/);
+  await lan.options[1].onclick();
+  assert.match($("accessStatus").textContent, /长按/);
+  let copied;
+  app.navigator = { clipboard: { writeText(text) { copied = text; } } };
+  await lan.options[1].onclick();
+  assert.equal(copied, access.networks[0].url);
+  assert.equal($("accessStatus").dataset.state, "success");
+});
+
+test("access editor validates IPv4 lines and sends only mode, IPs and saved revision", async () => {
+  const { app, $, requests, answers } = page();
+  const ips = ["192.0.2.9", "192.0.2.10"];
+  answers.push(access, { ...access, mode: "allowlist", allowed_ips: ips, revision: "r2" });
+  await $("accessOpen").onclick();
+  $("accessMode").value = "allowlist";
+  $("accessMode").onchange();
+  assert.equal($("accessList").hidden, false);
+  for (const invalid of ["", "192.0.2.0/24", "192.0.2.009", "192.0.2.300", "192.0.2.9,192.0.2.10"]) {
+    $("accessIPs").value = invalid;
+    await $("accessSave").onclick();
+    assert.equal($("accessStatus").dataset.state, "error");
+  }
+  assert.equal(requests.length, 1);
+  $("accessIPs").value = "192.0.2.9\r\n 192.0.2.10\n\n 192.0.2.9";
+  app.render({ task: {} });
+  assert.equal($("accessMode").value, "allowlist");
+  await Promise.all([$("accessSave").onclick(), $("accessSave").onclick()]);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].body, { mode: "allowlist", allowed_ips: ips, revision: "r1" });
+  assert.match($("accessStatus").textContent, /已保存/);
+  $("accessMode").value = "local";
+  $("accessMode").onchange();
+  assert.equal($("accessList").hidden, true);
+  answers.push({ ...access, mode: "local", revision: "r3" });
+  await $("accessSave").onclick();
+  assert.deepEqual(requests[2].body, { mode: "local", allowed_ips: [], revision: "r2" });
+  assert.equal($("accessAddresses").options.length, 1);
+  assert.match($("accessCurrent").textContent, /仅本机/);
+  assert.ok(requests.every((r) => r.url === "/api/access"));
+});
+
+test("remote access never renders allowlisted addresses and cannot submit", async () => {
+  const { $, answers, requests } = page();
+  answers.push({ ...access, mode: "allowlist", can_edit: false, allowed_ips: ["192.0.2.9"] });
+  await $("accessOpen").onclick();
+  assert.equal($("accessEditor").hidden, true);
+  assert.equal($("accessSave").hidden, true);
+  assert.equal($("accessIPs").value, "");
+  assert.match($("accessReadOnly").textContent, /127\.0\.0\.1/);
+  assert.equal($("accessAddresses").options.length, 1);
+  assert.equal($("accessAddresses").options[0].options[0].options[1].textContent, access.networks[0].url);
+  await $("accessSave").onclick();
+  assert.equal(requests.length, 1);
+  answers.push({ ...access, can_edit: false, local_url: null, message: "单地址绑定" });
+  await $("accessRefresh").onclick();
+  assert.match($("accessReadOnly").textContent, /绑定/);
+  assert.match($("accessStatus").textContent, /单地址/);
+});
+
+test("access conflict preserves the unsaved selection; closing drops pending responses and IPs", async () => {
+  const { $, answers } = page();
+  answers.push(access, { ok: false, message: "设置已过期，请重新读取" });
+  await $("accessOpen").onclick();
+  $("accessMode").value = "allowlist";
+  $("accessIPs").value = "192.0.2.9";
+  await $("accessSave").onclick();
+  assert.equal($("accessIPs").value, "192.0.2.9");
+  assert.match($("accessStatus").textContent, /过期/);
+  assert.match($("accessCurrent").textContent, /同网段/);
+  let finish;
+  answers.push(new Promise((resolve) => { finish = resolve; }));
+  const late = $("accessRefresh").onclick();
+  $("accessClose").onclick();
+  finish({ ...access, mode: "allowlist", allowed_ips: ["192.0.2.9"] });
+  await late;
+  assert.equal($("accessIPs").value, "");
+  assert.equal($("accessContent").hidden, true);
+  answers.push({ ok: false, message: "读取失败" });
+  await $("accessOpen").onclick();
+  assert.equal($("accessEditor").hidden, true);
+  assert.equal($("accessRefresh").disabled, false);
+  assert.match($("accessStatus").textContent, /失败/);
 });

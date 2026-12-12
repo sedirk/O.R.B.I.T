@@ -2038,7 +2038,156 @@ async function writeLabels(pending) {
   await submitTask("/api/write_labels", { ...options, ...target, asset_code: code }, pending);
 }
 
+// Access policy has its own version and owner. Never merge it into the
+// workstation settings or overwrite an unsaved selection from the SSE feed.
+const accessModes = new Map([
+  ["lan", "同网段设备"],
+  ["local", "仅本机"],
+  ["allowlist", "指定 IPv4"],
+]);
+let accessRevision = null;
+let accessRequest = 0;
+
+function accessFeedback(message, status = "") {
+  $("accessStatus").textContent = message || "";
+  $("accessStatus").dataset.state = status;
+}
+
+function addAccessAddress(label, url) {
+  const row = document.createElement("div");
+  row.className = "access-address";
+  const info = document.createElement("div");
+  const name = document.createElement("small");
+  name.textContent = label;
+  const address = document.createElement("code");
+  address.textContent = url;
+  info.appendChild(name);
+  info.appendChild(address);
+  row.appendChild(info);
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "mini-button";
+  copy.textContent = "复制地址";
+  copy.onclick = async () => {
+    const request = accessRequest;
+    try {
+      await navigator.clipboard.writeText(url);
+      if (request === accessRequest) accessFeedback("已复制 " + url, "success");
+    } catch {
+      if (request !== accessRequest) return;
+      // HTTP LAN pages may not have access to the asynchronous Clipboard API.
+      const selection = window.getSelection?.();
+      selection?.selectAllChildren(address);
+      accessFeedback("浏览器未授权自动复制，请长按地址或使用复制快捷键。");
+    }
+  };
+  row.appendChild(copy);
+  $("accessAddresses").appendChild(row);
+}
+
+function updateAccessMode() {
+  $("accessList").hidden = $("accessMode").value !== "allowlist";
+}
+
+function displayAccess(data, saved) {
+  const editable = data.can_edit === true && !!data.revision;
+  accessRevision = editable ? data.revision : null;
+  $("accessCurrent").textContent = "当前生效 · " + accessModes.get(data.mode);
+  $("accessClient").textContent = "当前设备 " + (data.client_ip || "未知");
+  $("accessAddresses").innerHTML = "";
+  if (editable && data.local_url) addAccessAddress("本机入口", data.local_url);
+  if (data.mode !== "local" || !data.local_url) {
+    for (const network of data.networks || []) {
+      const prefix = data.mode === "local" ? "本机入口" :
+        data.mode === "allowlist" ? "仅指定设备 · " + network.cidr : "生效网段 · " + network.cidr;
+      addAccessAddress(prefix, network.url);
+    }
+  }
+  $("accessReadOnly").hidden = editable;
+  $("accessReadOnly").textContent = "此处仅供查看。请在运行服务的电脑上通过" +
+    (data.local_url ? " 127.0.0.1 本机入口" : "绑定的本机地址") + "修改设置。";
+  $("accessEditor").hidden = !editable;
+  $("accessSave").hidden = !editable;
+  $("accessMode").value = data.mode;
+  $("accessIPs").value = editable ? (data.allowed_ips || []).join("\n") : "";
+  updateAccessMode();
+  $("accessContent").hidden = false;
+  accessFeedback([saved ? "访问设置已保存" : "", data.message].filter(Boolean).join(" · "), saved ? "success" : "");
+}
+
+function clearAccess() {
+  accessRequest++;
+  accessRevision = null;
+  $("accessContent").hidden = $("accessEditor").hidden = $("accessSave").hidden = true;
+  $("accessIPs").value = "";
+  $("accessAddresses").innerHTML = "";
+  accessFeedback("");
+}
+
+function accessPayload() {
+  const mode = $("accessMode").value;
+  if (!accessModes.has(mode)) throw new Error("请选择访问范围。");
+  const ips = new Set();
+  if (mode === "allowlist") {
+    const lines = $("accessIPs").value.split(/\r?\n/);
+    lines.forEach((line, index) => {
+      const ip = line.trim();
+      if (!ip) return;
+      const parts = ip.split(".");
+      if (parts.length !== 4 || parts.some((part) => !/^(0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255)) {
+        throw new Error("第 " + (index + 1) + " 行的 IPv4 地址无效，每行请只填一个地址。");
+      }
+      ips.add(ip);
+    });
+    if (!ips.size) throw new Error("请至少填写一个同网段设备的 IPv4 地址。");
+  }
+  return { mode, allowed_ips: Array.from(ips), revision: accessRevision };
+}
+
+async function requestAccess(save = false) {
+  if (save && (!accessRevision || $("accessSave").disabled)) return;
+  if (!save) clearAccess();
+  const request = ++accessRequest;
+  const controls = ["accessMode", "accessIPs", "accessSave", "accessRefresh"];
+  for (const id of controls) $(id).disabled = true;
+  accessFeedback(save ? "正在保存…" : "正在读取访问设置…");
+  try {
+    const options = save ? {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(accessPayload()),
+    } : { cache: "no-store" };
+    const response = await fetch("/api/access", options);
+    const data = await response.json();
+    if (request !== accessRequest) return;
+    if (!response.ok || !data.ok || !accessModes.has(data.mode)) {
+      accessFeedback(data.message || "访问设置不可用，请重新读取。", "error");
+      return;
+    }
+    displayAccess(data, save);
+  } catch (err) {
+    if (request !== accessRequest) return;
+    accessFeedback(err instanceof Error && !(err instanceof TypeError) && !(err instanceof SyntaxError)
+      ? err.message : "连接异常，请重新读取以核对生效范围。", "error");
+  } finally {
+    if (request === accessRequest) {
+      for (const id of controls) $(id).disabled = false;
+    }
+  }
+}
+
 function attachHandlers() {
+  $("accessOpen").addEventListener("click", () => {
+    $("accessDialog").showModal();
+    return requestAccess();
+  });
+  $("accessClose").addEventListener("click", () => $("accessDialog").close());
+  $("accessDialog").addEventListener("close", clearAccess);
+  $("accessRefresh").addEventListener("click", () => requestAccess());
+  $("accessSave").addEventListener("click", () => requestAccess(true));
+  $("accessMode").addEventListener("change", () => {
+    updateAccessMode();
+    accessFeedback("更改尚未保存。");
+  });
+  $("accessIPs").addEventListener("input", () => accessFeedback("更改尚未保存。"));
   $("themeToggle").addEventListener("click", toggleTheme);
   document.querySelectorAll("[data-app-mode]").forEach((button) => {
     button.addEventListener("click", () => setAppMode(button.dataset.appMode || "intake"));

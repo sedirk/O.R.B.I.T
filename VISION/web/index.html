@@ -20,7 +20,10 @@
       <button class="mode-button active" data-app-mode="intake">入库</button>
       <button class="mode-button" data-app-mode="find">找物</button>
     </div>
-    <button id="themeToggle" class="theme-toggle" type="button" aria-label="切换主题">明亮</button>
+    <div class="top-actions">
+      <button id="accessOpen" class="theme-toggle" type="button" aria-haspopup="dialog" aria-controls="accessDialog">访问控制</button>
+      <button id="themeToggle" class="theme-toggle" type="button" aria-label="切换主题">明亮</button>
+    </div>
     <div class="chips">
       <span class="chip" id="chip-realsense">主相机</span>
       <span class="chip" id="chip-scale">Scale</span>
@@ -465,6 +468,43 @@
       <pre id="logBox" class="log-box"></pre>
     </section>
   </main>
+
+  <dialog id="accessDialog" aria-labelledby="accessTitle">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h2 id="accessTitle">访问控制</h2>
+        <button id="accessClose" type="button" class="mini-button" autofocus>关闭</button>
+      </div>
+      <div class="modal-body">
+        <div id="accessContent" hidden>
+          <div class="access-summary">
+            <strong id="accessCurrent"></strong>
+            <span id="accessClient"></span>
+          </div>
+          <div id="accessAddresses"></div>
+          <p class="review-note">获准设备无需密码即可查看库存、修改记录和操作外设。请仅向可信设备开放。</p>
+          <p id="accessReadOnly" hidden>此处仅供查看。请在运行服务的电脑上通过 127.0.0.1 本机入口修改设置。</p>
+          <div id="accessEditor" hidden>
+            <label for="accessMode">允许访问的设备</label>
+            <select id="accessMode">
+              <option value="lan">同网段设备（默认）</option>
+              <option value="local">仅本机</option>
+              <option value="allowlist">同网段内指定 IPv4</option>
+            </select>
+            <div id="accessList" hidden>
+              <label for="accessIPs">允许的设备 IPv4 地址，每行一个</label>
+              <textarea id="accessIPs" rows="4" autocomplete="off" spellcheck="false"></textarea>
+            </div>
+          </div>
+        </div>
+        <p id="accessStatus" role="status" aria-live="polite"></p>
+      </div>
+      <div class="modal-actions">
+        <button id="accessRefresh" type="button" class="mini-button">重新读取</button>
+        <button id="accessSave" type="button" class="button primary" hidden>保存设置</button>
+      </div>
+    </div>
+  </dialog>
 
   <div id="rfidConfirmModal" class="modal-backdrop" hidden>
     <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="rfidConfirmTitle">

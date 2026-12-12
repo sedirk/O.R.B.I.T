@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "resolve_orbit_python.ps1")
 $python = Resolve-OrbitPython
 
-$hostName = if ($env:ORBIT_WEB_HOST) { $env:ORBIT_WEB_HOST } else { "127.0.0.1" }
+$hostName = if ($env:ORBIT_WEB_HOST) { $env:ORBIT_WEB_HOST } else { "0.0.0.0" }
 $port = if ($env:ORBIT_WEB_PORT) { $env:ORBIT_WEB_PORT } else { "8765" }
 $logDir = Join-Path $PSScriptRoot "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -82,13 +82,35 @@ Set-OrbitEnvDefault "RFID_PORT" "" "rfid_port"
 Set-OrbitEnvDefault "SCALE_PORT" "COM9" "scale_port"
 Set-OrbitEnvDefault "SCALE_BAUD" "9600" "scale_baud"
 
+$healthHost = if ($hostName -eq "0.0.0.0") { "127.0.0.1" } else { $hostName }
+function Show-OrbitAddresses {
+    $client = New-Object System.Net.WebClient
+    try {
+        $client.Proxy = $null
+        $client.Encoding = [System.Text.Encoding]::UTF8
+        $access = $client.DownloadString("http://${healthHost}:$port/api/access") | ConvertFrom-Json
+        if (!$access.ok) { throw "Cannot read O.R.B.I.T. access policy." }
+        Write-Host "Console: http://${healthHost}:$port"
+        Write-Host "Access: $($access.mode)"
+        if ($access.mode -ne "local") {
+            foreach ($network in $access.networks) {
+                Write-Host "LAN: $($network.url) ($($network.cidr))"
+            }
+        }
+        if ($access.message) { Write-Warning $access.message }
+    } finally {
+        $client.Dispose()
+    }
+}
+
 $existing = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
 if ($existing) {
-    Write-Host "Web GUI port already listening: http://${hostName}:$port"
+    Write-Host "Port $port is already in use. Checking the existing console."
+    Show-OrbitAddresses
     exit 0
 }
 
-Write-Host "Starting O.R.B.I.T. Web GUI: http://${hostName}:$port"
+Write-Host "Starting O.R.B.I.T. Web GUI"
 Write-Host "Logs:"
 Write-Host "  $stdoutLog"
 Write-Host "  $stderrLog"
@@ -103,6 +125,12 @@ Start-Process `
     -RedirectStandardOutput $stdoutLog `
     -RedirectStandardError $stderrLog
 
-Start-Sleep -Seconds 2
-$healthHost = if ($hostName -eq "0.0.0.0") { "127.0.0.1" } else { $hostName }
-Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "http://${healthHost}:$port/api/status" | Select-Object -ExpandProperty Content
+for ($attempt = 0; $attempt -lt 15; $attempt++) {
+    Start-Sleep -Milliseconds 500
+    try {
+        Show-OrbitAddresses
+        return
+    } catch {
+        if ($attempt -eq 14) { throw "Console not ready. Check $stderrLog. $_" }
+    }
+}

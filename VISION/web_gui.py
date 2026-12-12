@@ -9,6 +9,7 @@ import os
 import queue
 import re
 import subprocess
+import socket
 import sys
 import threading
 import time
@@ -21,6 +22,7 @@ import requests
 import cv2
 
 from intake import apply_edits
+from lan_access import AccessConflict, LanAccess
 from inventory import inventory_rows
 from homebox import HomeboxClient, HomeboxError
 from labels import canonical_asset_code, display_code, item_url, print_item_label_set, rfid_epc_code, rfid_epc_hex, rfid_payload
@@ -41,7 +43,7 @@ INTAKE_RECORD_DIR = ROOT / "intake_records"
 INTAKE_RECORD_SCHEMA = "orbit.intake_record"
 INTAKE_RECORD_VERSION = 1
 
-DEFAULT_HOST = os.getenv("ORBIT_WEB_HOST", "127.0.0.1")
+DEFAULT_HOST = os.getenv("ORBIT_WEB_HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.getenv("ORBIT_WEB_PORT", "8765"))
 DEFAULT_HOMEBOX_URL = os.getenv("HOMEBOX_URL", "http://127.0.0.1:3100")
 DEFAULT_OLLAMA_URL = os.getenv("OLLAMA_API_URL", "http://127.0.0.1:11434/api/chat")
@@ -1900,6 +1902,11 @@ task_runner = TaskRunner()
 
 
 class OrbitHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, handler, *, access_path=None):
+        super().__init__(server_address, handler)
+        path = access_path or LOCAL_CONFIG_PATH.with_name(LOCAL_CONFIG_PATH.name + ".access.json")
+        self.access = LanAccess(self.server_address, path)
+
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
@@ -1913,9 +1920,44 @@ class OrbitHandler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stdout.write("%s - %s\n" % (self.address_string(), fmt % args))
 
+    def _permitted(self):
+        return self.server.access.permits(self.client_address[0], self.connection.getsockname()[0])
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if not self._permitted():
+            self._json({"ok": False, "message": "当前设备不在允许的访问范围内"}, 403)
+            return False
+        # Only accept URLs for this console, even if a browser can resolve
+        # unrelated hostnames to a workstation address. Do not use proxy headers.
+        destination, port = self.connection.getsockname()[:2]
+        names = {destination, socket.gethostname().lower(), socket.gethostname().lower() + ".local"}
+        if destination.startswith("127."):
+            names.add("localhost")
+        valid = {f"{host}:{port}" for host in names}
+        if port == 80:
+            valid.update(names)
+        host = self.headers.get("Host", "").lower()
+        origin = self.headers.get("Origin")
+        if (len(self.headers.get_all("Host", [])) != 1 or host not in valid or
+                (origin and origin.lower() != "http://" + host) or
+                self.headers.get("Sec-Fetch-Site") == "cross-site"):
+            self._json({"ok": False, "message": "请使用控制台显示的本机或局域网地址"}, 403)
+            return False
+        return True
+
+    def end_headers(self):
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        super().end_headers()
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == "/api/access":
+            return self._json(self.server.access.describe(self.client_address[0], self.connection.getsockname()[0]))
         if path == "/api/status":
             return self._json(self._status_payload())
         if path == "/api/task":
@@ -1947,11 +1989,24 @@ class OrbitHandler(SimpleHTTPRequestHandler):
             return self._json({"ok": False, "message": str(exc), "task": task_runner.snapshot()}, 409)
 
     def _dispatch_post(self):
-        origin = self.headers.get("Origin")
-        if origin and urlparse(origin).netloc != self.headers.get("Host"):
-            return self._json({"ok": False, "message": "仅允许工作台同源操作"}, 403)
         parsed = urlparse(self.path)
+        peer, destination = self.client_address[0], self.connection.getsockname()[0]
+        if parsed.path == "/api/access" and not self.server.access.can_edit(peer, destination):
+            return self._json({"ok": False, "message": "访问设置只能在服务端本机修改"}, 403)
+        if self.headers.get_content_type() != "application/json":
+            return self._json({"ok": False, "message": "请求需要使用 application/json"}, 415)
         payload = self._read_json()
+        if not self._permitted():
+            return self._json({"ok": False, "message": "设备访问权限已更改"}, 403)
+        if parsed.path == "/api/access":
+            try:
+                return self._json(self.server.access.save(payload, peer, destination))
+            except AccessConflict as exc:
+                return self._json({"ok": False, "message": str(exc)}, 409)
+            except ValueError as exc:
+                return self._json({"ok": False, "message": str(exc)}, 400)
+            except OSError:
+                return self._json({"ok": False, "message": "无法写入本地访问配置，原设置未改变"}, 500)
         if parsed.path == "/api/action":
             config = config_snapshot()
             # Carry one configuration snapshot through command construction and process start.
@@ -2030,7 +2085,9 @@ class OrbitHandler(SimpleHTTPRequestHandler):
 
     def _read_json(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0:
+        if length < 0 or length > 16 * 1024 * 1024:
+            raise ValueError("请求大小无效")
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
         try:
@@ -2054,9 +2111,9 @@ class OrbitHandler(SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
-        while True:
+        while self._permitted():
             try:
                 data = json_dumps(self._status_payload()).decode("utf-8")
                 self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
@@ -2583,10 +2640,11 @@ def main():
     args = parser.parse_args()
 
     LOG_DIR.mkdir(exist_ok=True)
+    server = OrbitHTTPServer((args.host, args.port), OrbitHandler)
     scale_monitor.start()
     status_probe.start()
-    server = OrbitHTTPServer((args.host, args.port), OrbitHandler)
-    print(f"O.R.B.I.T. Web GUI listening on http://{args.host}:{args.port}")
+    host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
+    print(f"O.R.B.I.T. Web GUI http://{host}:{server.server_port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

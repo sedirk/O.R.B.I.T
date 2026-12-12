@@ -16,7 +16,7 @@ O.R.B.I.T. 是一个面向工作室、实验室和零件仓的半自动物品管
 
 ## 当前能力
 
-- 网页控制台默认只监听本机 `127.0.0.1:8765`，可按需启用局域网访问。
+- 网页控制台默认允许本机与同一物理局域网的 IPv4 设备访问。在顶栏「访问控制」里可复制地址、切换为仅本机或指定设备。
 - 主相机用于俯拍识别和尺寸估算，当前优先支持 Intel RealSense D435i 的 RGB-D 数据。
 - 辅助相机可配置为任意 USB 摄像头，用于补充侧面、品牌、型号和标签信息。
 - 图像分割模式支持 `auto`、`scale`、`macro`、`full`、`furniture`，默认使用 `auto`。
@@ -48,6 +48,7 @@ O.R.B.I.T. 是一个面向工作室、实验室和零件仓的半自动物品管
 | --- | --- |
 | `VISION/web_gui.py` | 网页控制台后端，提供 HTTP API、状态轮询、任务执行和硬件控制 |
 | `VISION/web/` | 网页控制台前端 |
+| `VISION/lan_interfaces.py`、`VISION/lan_access.py` | 识别活动物理网卡和实际子网，执行访问策略 |
 | `VISION/main.py` | 命令行入口，包含诊断、拍照、识别、称重、RFID 等命令 |
 | `VISION/vision.py` | 图像采集、分割、框选、曝光补偿、尺寸估算和 AI 数据规范化 |
 | `VISION/scale.py` | 电子秤串口读取 |
@@ -117,25 +118,29 @@ $env:ORBIT_LABEL_RIBBON_COLOR = "#FFFFFF"
 或直接启动：
 
 ```powershell
-python .\VISION\web_gui.py --host 127.0.0.1 --port 8765
+python .\VISION\web_gui.py --port 8765
 ```
 
-本机访问：
+## 局域网与访问控制
 
-```text
-http://127.0.0.1:8765
-```
+在运行服务的电脑上打开 [本机控制台](http://127.0.0.1:8765)，点顶栏 **访问控制**。复制「生效网段」下的地址，在同一局域网的手机或另一台电脑上打开。启动脚本也会输出可用地址。
 
-控制台没有独立登录保护。仅限可信局域网，启动前可设置 `$env:ORBIT_WEB_HOST` 为工作站的局域网地址，重启服务后访问下列地址。
+| 访问模式 | 可使用控制台的设备 |
+| --- | --- |
+| 同网段设备（默认） | 本机，以及与接收请求的物理网卡处在同一 IPv4 子网内的设备 |
+| 仅本机 | 使用本机回环地址访问的设备 |
+| 同网段内指定 IPv4 | 本机与指定设备，每行填写一个同网段 IPv4 地址。分配地址改变后需同步更新名单 |
 
-```text
-http://<本机局域网 IP>:8765
-```
+只有本机管理入口可以保存访问策略。保存后立即限制后续请求，已撤销设备的状态推送会停止。策略单独存入 `VISION/orbit_runtime.local.json.access.json`，重启保留。指定 `ORBIT_CONFIG_FILE` 时在相应配置路径后附加 `.access.json`。该文件损坏时会限制为仅本机。
 
-如果其他机器打不开 GUI，请先确认 Windows 防火墙允许 `8765` 端口：
+默认监听 `0.0.0.0:8765`，程序按实际掩码匹配每个连接。只考虑支持的有线和无线物理网卡及其私有 IPv4 网段。找不到合适接口时仅本机可用。网络变化后检测结果最多缓存 30 秒。若曾显式设置 `ORBIT_WEB_HOST` 或 `--host`，启动绑定仍优先。绑定单一局域网地址时，请在服务端电脑上通过该地址管理。需要硬性限制为本机监听时可传 `--host 127.0.0.1`。
+
+**获准的设备无需密码即可查看库存、修改记录和操作外设。** 仅在可信网络使用，避免使用端口转发或反向代理向外开放。IP 名单不验证人员身份。
+
+Windows 下若其他设备无法访问，请确认设备在同一子网且未启用客户端隔离。在管理员 PowerShell 内运行下列命令可为当前工作站的 Python 和网页端口添加入站规则，限专用或域网络的有线和无线本地 IPv4 子网。
 
 ```powershell
-Start-Process powershell -Verb RunAs -ArgumentList "-ExecutionPolicy Bypass -File .\VISION\add_web_gui_firewall_rule_admin.ps1"
+.\VISION\add_web_gui_firewall_rule_admin.ps1
 ```
 
 ## 入库流程

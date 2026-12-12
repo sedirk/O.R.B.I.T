@@ -128,6 +128,11 @@ body {
   background: var(--control-hover);
 }
 
+.top-actions {
+  display: flex;
+  gap: 6px;
+}
+
 .mark {
   width: 42px;
   height: 42px;
@@ -1305,6 +1310,95 @@ select:focus {
   align-items: center;
 }
 
+#accessDialog {
+  width: min(540px, calc(100vw - 24px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  color: var(--text);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+#accessDialog::backdrop {
+  background: rgba(8, 13, 16, 0.54);
+}
+
+#accessDialog [hidden] {
+  display: none;
+}
+
+#accessDialog .modal-panel {
+  width: 100%;
+  max-height: calc(100dvh - 24px);
+  background: var(--panel);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.access-summary,
+.access-address {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.access-summary {
+  flex-wrap: wrap;
+}
+
+.access-summary strong,
+#accessStatus[data-state="success"] {
+  color: var(--green);
+}
+
+.access-summary span,
+.access-address small,
+#accessStatus {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.access-address > div {
+  min-width: 0;
+}
+
+.access-address code {
+  display: block;
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+
+#accessDialog label,
+#accessReadOnly,
+#accessStatus:not(:empty) {
+  display: block;
+  margin-top: 14px;
+  overflow-wrap: anywhere;
+}
+
+#accessMode,
+#accessIPs {
+  width: 100%;
+  color: var(--text);
+  border: 1px solid var(--line);
+  background: var(--input);
+  margin-top: 6px;
+}
+
+#accessIPs {
+  padding: 8px;
+  resize: vertical;
+  font: 15px/1.5 monospace;
+}
+
+#accessStatus[data-state="error"] {
+  color: var(--red);
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -1609,7 +1703,20 @@ body[data-theme="light"] ::placeholder {
     align-items: flex-start;
     gap: 12px;
     padding: 14px;
-    flex-direction: column;
+    flex-wrap: wrap;
+  }
+
+  .topbar .chips {
+    justify-content: flex-start;
+  }
+
+  #accessMode,
+  #accessDialog button {
+    min-height: 42px;
+  }
+
+  #accessIPs {
+    font-size: 16px;
   }
 
   .layout {
